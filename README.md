@@ -1,0 +1,218 @@
+# AlphaZero From Scratch
+
+An advanced implementation of the AlphaZero algorithm for classic board games, built with PyTorch. This repository provides a comprehensive, single-file training pipeline (`fullpipe.py`) that is highly configurable and supports parallel self-play.
+
+![tictactoe](https://raw.githubusercontent.com/foersterrobert/AlphaZero/master/assets/tictactoe.gif)
+![connectfour](https://raw.githubusercontent.com/foersterrobert/AlphaZero/master/assets/connectfour.gif)
+
+## Features
+
+- **Monolithic & Understandable**: The core logic is contained within `fullpipe.py`, making it easy to follow the entire pipeline from game logic to training.
+- **Pluggable Games**: Easily switch between `TicTacToe`, `ConnectFour`, and `Othello`.
+- **Parallel Self-Play**: Accelerates data generation by running multiple games in parallel.
+- **Configurable**: Almost every hyperparameter can be controlled via environment variables.
+- **PyTorch Native**: Leverages modern PyTorch features like `torch.compile()` and Automatic Mixed Precision (AMP) for performance.
+- **Web UI**: Play against your trained models using a simple Flask-based web interface (`app.py`).
+
+## Architecture Overview
+
+The project is centered around `fullpipe.py`, which contains all the necessary components for AlphaZero. The `app.py` file serves as a frontend to interact with the trained models.
+
+```mermaid
+graph TD
+    subgraph "Core Components"
+        A[fullpipe.py]
+        B[app.py]
+    end
+
+    subgraph "Data & Models"
+        C[Game Checkpoints (*.pt)]
+        D[TensorBoard Logs (runs/)]
+    end
+
+    subgraph "Learning & Prototyping"
+        E[legacy/*.ipynb]
+    end
+
+    A -- Trains & Saves --> C
+    A -- Logs to --> D
+    B -- Loads --> C
+    E -- Educational Path --> A
+```
+
+## The AlphaZero Training Loop
+
+The training process follows the classic AlphaZero loop: self-play, store, and train. This cycle is repeated for a configured number of iterations.
+
+```mermaid
+graph TD
+    Start --> IterationLoop{For each iteration}
+    IterationLoop --> SelfPlay(1. Generate Self-Play Games)
+    SelfPlay --> Augment(2. Augment Game Data)
+    Augment --> Store(3. Store in Replay Buffer)
+    Store --> TrainingLoop{For each epoch}
+    TrainingLoop --> Sample(4. Sample from Replay Buffer)
+    Sample --> Train(5. Train Neural Network)
+    Train --> TrainingLoop
+    TrainingLoop -- End Epochs --> Evaluate(6. Evaluate Model)
+    Evaluate --> Save(7. Save Checkpoint)
+    Save --> IterationLoop
+    IterationLoop -- End Iterations --> End
+```
+
+## Monte Carlo Tree Search (MCTS)
+
+At the heart of AlphaZero's decision-making is the MCTS algorithm. At each move, it intelligently explores the game tree to find the best action.
+
+```mermaid
+graph TD
+    StartSearch[Start MCTS Search at Root Node] --> Select
+    subgraph "Repeat for N Searches"
+        Select{1. Select leaf node using UCB score} --> CheckTerminal{Is node terminal?}
+        CheckTerminal -- Yes --> Backpropagate[4. Backpropagate terminal value]
+        CheckTerminal -- No --> Expand[2. Expand leaf node]
+        Expand --> EvaluateNN[3. Evaluate new node with ResNet]
+        EvaluateNN --> Backpropagate
+        Backpropagate --> Select
+    end
+    Select -- Search Budget Exhausted --> GetProbs[Calculate Action Probabilities]
+    GetProbs --> EndSearch[Return Probabilities]
+```
+
+## Getting Started
+
+### Installation
+
+1.  Clone the repository:
+    ```bash
+    git clone https://github.com/gvrubim/AlphaZeroFromScratch-main.git
+    cd AlphaZeroFromScratch-main
+    ```
+
+2.  Install the required dependencies. It is recommended to use a virtual environment.
+    ```bash
+    pip install torch numpy tqdm flask
+    # For TensorBoard logging
+    pip install tensorboard
+    ```
+
+### Training a Model
+
+The main training script is `fullpipe.py`. Configuration is managed through `config.json` with command-line overrides.
+
+-   To train a **Connect Four** model:
+    ```bash
+    python fullpipe.py --game connect_four
+    ```
+
+-   To train an **Othello/Reversi** model:
+    ```bash
+    python fullpipe.py --game othello
+    python fullpipe.py --game othello --device cuda --batch-size 512 --num-parallel-games 256 --num-selfplay-iterations 4000 --num-searches 160
+    ```
+
+-   To train a **Tic-Tac-Toe** model:
+    ```bash
+    python fullpipe.py --game tic_tac_toe
+    ```
+
+-   To override specific hyperparameters:
+    ```bash
+    python fullpipe.py --game connect_four --num-iterations 50 --batch-size 1024
+    ```
+
+-   To resume training from a checkpoint:
+    ```bash
+    python fullpipe.py --game connect_four --resume model_10_ConnectFour.pt
+    ```
+
+Training progress is logged to console and TensorBoard. View TensorBoard with:
+```bash
+tensorboard --logdir runs
+```
+
+### Playing Against the Model
+
+Once you have a trained model checkpoint (`.pt` file), you can play against it using the web UI.
+
+1.  Run the Flask application:
+    ```bash
+    python app.py
+    ```
+
+2.  Open your web browser and navigate to `http://127.0.0.1:5001`.
+
+The application will automatically load the latest appropriate model file from the root directory.
+
+## Configuration
+
+The training pipeline uses `config.json` for default settings with command-line overrides via argparse.
+
+### Configuration File (config.json)
+
+The `config.json` file contains game-specific configurations for ConnectFour and TicTacToe:
+
+```json
+{
+  "games": {
+    "connect_four": {
+      "num_res_blocks": 12,
+      "num_hidden_channels": 192,
+      "optimizer": {
+        "lr": 0.0015,
+        "weight_decay": 0.00025
+      },
+      "args": {
+        "C": 2.5,
+        "num_searches": 256,
+        "num_iterations": 60,
+        "num_selfPlay_iterations": 4096,
+        "num_parallel_games": 24,
+        "num_epochs": 8,
+        "batch_size": 512,
+        "temperature": 0.95,
+        ...
+      }
+    }
+  }
+}
+```
+
+### Command-Line Arguments
+
+Override any configuration parameter via command line:
+
+| Argument | Description | Example |
+|----------|-------------|---------|
+| `--game` | Game to train (required) | `--game connect_four` |
+| `--num-iterations` | Total training iterations | `--num-iterations 50` |
+| `--num-selfplay-iterations` | Games per iteration | `--num-selfplay-iterations 4096` |
+| `--num-parallel-games` | Parallel self-play games | `--num-parallel-games 24` |
+| `--num-searches` | MCTS simulations per move | `--num-searches 256` |
+| `--batch-size` | Training batch size | `--batch-size 512` |
+| `--learning-rate` | Optimizer learning rate | `--learning-rate 0.0015` |
+| `--num-res-blocks` | ResNet residual blocks | `--num-res-blocks 12` |
+| `--num-hidden` | ResNet hidden channels | `--num-hidden 192` |
+| `--device` | Device (cuda/cpu/auto) | `--device cuda` |
+| `--resume` | Resume from checkpoint | `--resume model_5_ConnectFour.pt` |
+| `--log-level` | Logging level | `--log-level DEBUG` |
+
+Run `python fullpipe.py --help` for a complete list of arguments.
+
+## Code Structure
+
+-   `fullpipe.py`: The core training pipeline, including game logic, MCTS, neural network, and the main learning loop.
+-   `app.py`: A Flask web server for playing against trained models.
+-   `index.html`: The frontend for the web application.
+-   `legacy/`: A directory containing Jupyter notebooks that show the incremental development of the concepts.
+-   `runs/`: Default directory for TensorBoard log files.
+
+## Original Resources
+
+This implementation is based on the concepts and code from the following tutorial and papers:
+
+-   **Original Tutorial**: [AlphaZero](https://github.com/foersterrobert/AlphaZero)
+-   **AlphaZero Paper**: https://arxiv.org/pdf/1712.01815.pdf
+-   **Paper Walkthrough**: https://youtu.be/0slFo1rV0EM
+-   **MCTS Explained**: https://youtu.be/UXW2yZndl7U
+-   **AlphaZero Explained**: https://youtu.be/62nq4Zsn8vc

@@ -1,0 +1,26 @@
+# AlphaZero From Scratch - Python Dependencies
+# Install with: pip install -r requirements.txt
+
+# Core ML Framework
+torch>=2.0.0          # PyTorch for neural networks and tensor operations
+                      # Includes torch.nn, torch.optim, torch.cuda support
+                      # torch.compile() available in 2.0+
+
+# Numerical Computing
+numpy>=1.21.0         # Array operations, game state representation
+
+# Progress Bars
+tqdm>=4.65.0          # Training progress visualization
+                      # Used for self-play and training epoch progress
+
+# Visualization & Monitoring
+tensorboard>=2.13.0   # Training metrics visualization and experiment tracking
+                      # View with: tensorboard --logdir runs
+
+# Web Interface (optional, for app.py)
+flask>=2.3.0          # Web server for playing against trained models
+                      # Required only if running app.py
+
+# Optional: Performance & Utilities
+# psutil>=5.9.0       # System memory monitoring (optional)
+# GPUtil>=1.4.0       # GPU memory monitoring (optional)

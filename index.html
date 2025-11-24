@@ -1,0 +1,710 @@
+<!DOCTYPE html>
+<!--
+AlphaZero Connect Four Web Interface
+Plays Connect Four using pre-trained model (model_7_ConnectFour.pt)
+Uses MCTS search with live visualization
+-->
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>AlphaZero Connect Four</title>
+    <script src="https://d3js.org/d3.v7.min.js"></script>
+    <style>
+        :root {
+            --cell-size: 55px;
+            --human-color: #f94144;
+            --agent-color: #277da1;
+            --empty-color: #f1faee;
+            --background: #1d3557;
+            --panel-bg: #f8f9fa;
+        }
+        body {
+            font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+            background-color: var(--background);
+            color: #111;
+            margin: 0;
+            padding: 0;
+        }
+        header {
+            background: #14213d;
+            color: #fefefe;
+            padding: 16px 24px;
+        }
+        .container {
+            display: flex;
+            flex-direction: column;
+            gap: 16px;
+            padding: 24px;
+        }
+        .controls {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 16px;
+            background: var(--panel-bg);
+            padding: 16px;
+            border-radius: 8px;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+        }
+        .controls label {
+            font-weight: 600;
+        }
+        select, button, input[type="range"] {
+            font-size: 1rem;
+            padding: 8px;
+            border-radius: 6px;
+            border: 1px solid #ced4da;
+        }
+        button {
+            background: #14213d;
+            color: #fefefe;
+            cursor: pointer;
+        }
+        button:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
+        .main {
+            display: grid;
+            grid-template-columns: minmax(320px, 500px) minmax(600px, 1fr);
+            gap: 24px;
+        }
+        .panel {
+            background: var(--panel-bg);
+            border-radius: 10px;
+            padding: 20px;
+            box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
+        }
+        .status {
+            background: #f8f9fa;
+            border-left: 6px solid #457b9d;
+            padding: 12px 16px;
+            border-radius: 6px;
+            font-weight: 600;
+        }
+        #board {
+            display: grid;
+            gap: 6px;
+            justify-content: center;
+            margin-top: 16px;
+        }
+        .cell {
+            width: var(--cell-size);
+            height: var(--cell-size);
+            background: var(--empty-color);
+            border-radius: 50%;
+            border: 2px solid #adb5bd;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            font-size: 1.8rem;
+            font-weight: 700;
+            color: #343a40;
+            cursor: pointer;
+            transition: transform 0.1s ease, box-shadow 0.1s ease;
+        }
+        .cell.square {
+            border-radius: 12px;
+        }
+        .cell:hover:not(.disabled) {
+            transform: translateY(-2px);
+            box-shadow: 0 6px 12px rgba(0, 0, 0, 0.15);
+        }
+        .cell.disabled {
+            cursor: not-allowed;
+            opacity: 0.6;
+        }
+        .cell.human {
+            background: var(--human-color);
+            color: #fff;
+        }
+        .cell.agent {
+            background: var(--agent-color);
+            color: #fff;
+        }
+        .sidebar h3, .sidebar h4 {
+            margin-top: 0;
+        }
+        #tree-view {
+            background: #212529;
+            color: #f8f9fa;
+            border-radius: 8px;
+            height: 450px;
+            overflow: auto;
+            position: relative;
+        }
+        #tree-view svg {
+            display: block;
+        }
+        .tree-node {
+            cursor: pointer;
+        }
+        .tree-node circle {
+            fill: #457b9d;
+            stroke: #14213d;
+            stroke-width: 2px;
+            transition: all 0.3s ease;
+        }
+        .tree-node.root circle {
+            fill: #f94144;
+            stroke: #a01c1e;
+        }
+        .tree-node.selected circle {
+            fill: #f94144;
+            stroke: #ffd700;
+            stroke-width: 4px;
+            filter: drop-shadow(0 0 8px #f94144);
+        }
+        .tree-node.selected .node-label {
+            fill: #ffd700;
+            font-weight: bold;
+            font-size: 12px;
+        }
+        .tree-node:hover circle {
+            fill: #5a9bd5;
+            stroke-width: 3px;
+        }
+        .tree-node text {
+            font-family: "Segoe UI", sans-serif;
+            font-size: 11px;
+            fill: #f8f9fa;
+            pointer-events: none;
+        }
+        .tree-link {
+            fill: none;
+            stroke: #6c757d;
+            stroke-width: 2px;
+            stroke-opacity: 0.6;
+        }
+        .tree-link.strong {
+            stroke: #f8f9fa;
+            stroke-width: 3px;
+            stroke-opacity: 0.9;
+        }
+        .node-label {
+            font-size: 10px;
+            fill: #ffffff;
+            text-anchor: middle;
+        }
+        .node-info {
+            font-size: 9px;
+            fill: #adb5bd;
+            text-anchor: middle;
+        }
+        #agent-status {
+            background: linear-gradient(135deg, #f94144 0%, #d62828 100%);
+            color: #ffffff;
+            padding: 16px;
+            border-radius: 8px;
+            margin-top: 16px;
+            font-weight: 600;
+            font-size: 1.1rem;
+            text-align: center;
+            box-shadow: 0 4px 12px rgba(249, 65, 68, 0.3);
+            display: none;
+        }
+        #agent-status.visible {
+            display: block;
+        }
+        #policy-list {
+            list-style: none;
+            padding: 0;
+            margin: 0;
+        }
+        #policy-list li {
+            padding: 4px 0;
+            font-family: "Courier New", Courier, monospace;
+        }
+        .flex-row {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+        }
+        .spacer {
+            flex: 1;
+        }
+        @media (max-width: 980px) {
+            .main {
+                grid-template-columns: 1fr;
+            }
+            .controls {
+                flex-direction: column;
+                align-items: flex-start;
+            }
+        }
+    </style>
+</head>
+<body>
+    <header>
+        <h1>AlphaZero Connect Four</h1>
+        <p>Play against an AlphaZero-trained agent with live MCTS visualization. Model: model_7_ConnectFour.pt</p>
+    </header>
+    <div class="container">
+        <div class="controls">
+            <label>
+                Game
+                <select id="game-select"></select>
+            </label>
+            <label class="flex-row">
+                MCTS Searches
+                <input type="range" id="search-slider" min="4" max="256" step="4" value="64">
+                <span id="search-value">64</span>
+            </label>
+            <button id="new-game">New Game</button>
+            <div class="spacer"></div>
+            <div id="turn-indicator">Loading...</div>
+        </div>
+
+        <div class="status" id="status">Initializing...</div>
+
+        <div class="main">
+            <div class="panel">
+                <h2>Game Board</h2>
+                <div id="board"></div>
+            </div>
+            <div class="panel sidebar">
+                <h3>MCTS Search Progress</h3>
+                <div>Iterations: <span id="iteration-count">0</span></div>
+                <div id="tree-view"></div>
+                <h4>Root Policy (Top Actions)</h4>
+                <ul id="policy-list"></ul>
+                <div id="agent-status"></div>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const gameSelect = document.getElementById('game-select');
+        const searchSlider = document.getElementById('search-slider');
+        const searchValue = document.getElementById('search-value');
+        const newGameBtn = document.getElementById('new-game');
+        const statusBox = document.getElementById('status');
+        const boardEl = document.getElementById('board');
+        const iterationCountEl = document.getElementById('iteration-count');
+        const treeViewEl = document.getElementById('tree-view');
+        const policyListEl = document.getElementById('policy-list');
+        const agentStatusEl = document.getElementById('agent-status');
+        const turnIndicatorEl = document.getElementById('turn-indicator');
+
+        let gamesMeta = {};
+        let sessionId = null;
+        let currentGameKey = null;
+        let currentState = [];
+        let currentValidMoves = [];
+        let currentPlayer = 1;
+        let humanPlayer = 1;
+        let agentPlayer = -1;
+        let gameOver = false;
+        let eventSource = null;
+        let lastTreeData = null;
+
+        const SYMBOLS = {
+            empty: '',
+            human: '●',
+            agent: '○',
+        };
+
+        function setStatus(message) {
+            statusBox.textContent = message;
+        }
+
+        function setTurnIndicator() {
+            if (gameOver) {
+                turnIndicatorEl.textContent = 'Game finished';
+                return;
+            }
+            if (currentPlayer === humanPlayer) {
+                turnIndicatorEl.textContent = 'Your turn';
+            } else {
+                turnIndicatorEl.textContent = 'Agent is thinking...';
+            }
+        }
+
+        function describeAction(action) {
+            if (!currentGameKey) {
+                return `action ${action}`;
+            }
+            const meta = gamesMeta[currentGameKey];
+            if (!meta) {
+                return `action ${action}`;
+            }
+            if (currentGameKey === 'connect_four') {
+                return `column ${action}`;
+            }
+            const row = Math.floor(action / meta.cols);
+            const col = action % meta.cols;
+            return `row ${row}, col ${col}`;
+        }
+
+        function renderTree(treeData, selectedAction = null) {
+            // Clear previous tree
+            treeViewEl.innerHTML = '';
+
+            if (!treeData) {
+                treeViewEl.innerHTML = '<div style="padding: 20px; text-align: center; color: #adb5bd;">Waiting for search...</div>';
+                return;
+            }
+
+            // Set up dimensions for horizontal tree
+            const width = 900;
+            const height = 400;
+            const nodeRadius = 20;
+            const levelWidth = 180;
+
+            // Create SVG
+            const svg = d3.select('#tree-view')
+                .append('svg')
+                .attr('width', width)
+                .attr('height', height);
+
+            const g = svg.append('g')
+                .attr('transform', 'translate(50, 0)');
+
+            // Convert tree data to d3 hierarchy
+            const root = d3.hierarchy(treeData);
+
+            // Calculate tree layout (horizontal)
+            const treeLayout = d3.tree()
+                .size([height - 40, width - 200])
+                .separation((a, b) => {
+                    // More separation for nodes with many siblings
+                    return (a.parent === b.parent ? 1 : 1.2);
+                });
+
+            treeLayout(root);
+
+            // Swap x and y for horizontal layout, and adjust horizontal spacing
+            root.each(d => {
+                const x = d.x;
+                d.x = d.depth * levelWidth + 40;
+                d.y = x + 20;
+            });
+
+            // Create links (edges) with curved paths
+            const links = g.selectAll('.tree-link')
+                .data(root.links())
+                .enter()
+                .append('path')
+                .attr('class', d => {
+                    // Highlight paths with high visit counts
+                    const visitRatio = d.target.data.visit_count / (d.source.data.visit_count || 1);
+                    return visitRatio > 0.1 ? 'tree-link strong' : 'tree-link';
+                })
+                .attr('d', d => {
+                    // Horizontal curved path
+                    return `M${d.source.x},${d.source.y}
+                            C${(d.source.x + d.target.x) / 2},${d.source.y}
+                            ${(d.source.x + d.target.x) / 2},${d.target.y}
+                            ${d.target.x},${d.target.y}`;
+                });
+
+            // Create nodes
+            const nodes = g.selectAll('.tree-node')
+                .data(root.descendants())
+                .enter()
+                .append('g')
+                .attr('class', d => {
+                    let classes = 'tree-node';
+                    if (d.depth === 0) {
+                        classes += ' root';
+                    } else if (d.depth === 1 && selectedAction !== null && d.data.action === selectedAction) {
+                        classes += ' selected';
+                    }
+                    return classes;
+                })
+                .attr('transform', d => `translate(${d.x},${d.y})`);
+
+            // Add circles for nodes, size based on visit count
+            nodes.append('circle')
+                .attr('r', d => {
+                    if (d.depth === 0) return nodeRadius;
+                    const visits = d.data.visit_count || 0;
+                    const maxVisits = root.data.visit_count || 1;
+                    return Math.max(12, Math.min(nodeRadius, 10 + (visits / maxVisits) * 10));
+                });
+
+            // Add action labels (to the left for horizontal layout)
+            nodes.append('text')
+                .attr('class', 'node-label')
+                .attr('dx', nodeRadius + 8)
+                .attr('dy', -8)
+                .attr('text-anchor', 'start')
+                .text(d => {
+                    if (d.depth === 0) return 'ROOT';
+                    return d.data.action_desc || `A${d.data.action}`;
+                });
+
+            // Add visit count inside the circle
+            nodes.append('text')
+                .attr('class', 'node-info')
+                .attr('dy', -2)
+                .attr('font-weight', 'bold')
+                .attr('font-size', '10px')
+                .text(d => d.data.visit_count || 0);
+
+            // Add value below visit count
+            nodes.append('text')
+                .attr('class', 'node-info')
+                .attr('dy', 8)
+                .attr('font-size', '8px')
+                .text(d => `${(d.data.value_avg || 0).toFixed(2)}`);
+
+            // Add tooltip on hover
+            nodes.append('title')
+                .text(d => {
+                    const action = d.data.action_desc || 'root';
+                    const visits = d.data.visit_count || 0;
+                    const value = (d.data.value_avg || 0).toFixed(3);
+                    const prior = d.data.prior !== null && d.data.prior !== undefined
+                        ? d.data.prior.toFixed(3)
+                        : 'n/a';
+                    return `${action}\nVisits: ${visits}\nValue: ${value}\nPrior: ${prior}`;
+                });
+        }
+
+        function renderPolicy(probs) {
+            policyListEl.innerHTML = '';
+            const entries = probs
+                .map((p, idx) => ({ action: idx, prob: p }))
+                .sort((a, b) => b.prob - a.prob)
+                .slice(0, 6);
+            for (const entry of entries) {
+                const li = document.createElement('li');
+                li.textContent = `${describeAction(entry.action)} — ${(entry.prob * 100).toFixed(1)}%`;
+                policyListEl.appendChild(li);
+            }
+        }
+
+        function stopAgentStream() {
+            if (eventSource) {
+                eventSource.close();
+                eventSource = null;
+            }
+        }
+
+        function renderBoard(matrix) {
+            const meta = gamesMeta[currentGameKey];
+            if (!meta) return;
+
+            boardEl.style.setProperty('grid-template-columns', `repeat(${meta.cols}, var(--cell-size))`);
+            boardEl.style.setProperty('grid-template-rows', `repeat(${meta.rows}, var(--cell-size))`);
+            boardEl.innerHTML = '';
+
+            for (let r = 0; r < meta.rows; r += 1) {
+                for (let c = 0; c < meta.cols; c += 1) {
+                    const cell = document.createElement('button');
+                    cell.classList.add('cell');
+                    if (currentGameKey === 'tic_tac_toe') {
+                        cell.classList.add('square');
+                    }
+                    let action;
+                    if (currentGameKey === 'connect_four') {
+                        action = c;
+                    } else {
+                        action = r * meta.cols + c;
+                    }
+                    cell.dataset.action = action;
+                    const value = matrix[r][c];
+                    if (value === humanPlayer) {
+                        cell.classList.add('human');
+                        cell.textContent = SYMBOLS.human;
+                    } else if (value === agentPlayer) {
+                        cell.classList.add('agent');
+                        cell.textContent = SYMBOLS.agent;
+                    } else {
+                        cell.textContent = SYMBOLS.empty;
+                    }
+
+                    const disable = gameOver ||
+                        currentPlayer !== humanPlayer ||
+                        !currentValidMoves ||
+                        currentValidMoves[action] === 0;
+
+                    if (disable) {
+                        cell.classList.add('disabled');
+                        cell.disabled = true;
+                    } else {
+                        cell.disabled = false;
+                        cell.addEventListener('click', handleCellClick);
+                    }
+                    boardEl.appendChild(cell);
+                }
+            }
+        }
+
+        async function fetchGames() {
+            const res = await fetch('/api/games');
+            const data = await res.json();
+            gamesMeta = {};
+            gameSelect.innerHTML = '';
+            data.games.forEach(game => {
+                gamesMeta[game.key] = game;
+                const option = document.createElement('option');
+                option.value = game.key;
+                option.textContent = game.label;
+                gameSelect.appendChild(option);
+            });
+            currentGameKey = gameSelect.value || data.games[0]?.key;
+        }
+
+        async function startSession() {
+            stopAgentStream();
+            if (sessionId) {
+                fetch(`/api/session/${sessionId}`, { method: 'DELETE' }).catch(() => {});
+            }
+
+            const res = await fetch('/api/session', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    game: currentGameKey,
+                    human_first: true,
+                }),
+            });
+
+            if (!res.ok) {
+                setStatus('Failed to start session.');
+                return;
+            }
+
+            const data = await res.json();
+            sessionId = data.session_id;
+            currentState = data.state.matrix;
+            currentValidMoves = data.valid_moves.mask;
+            currentPlayer = data.current_player;
+            humanPlayer = data.human_player;
+            agentPlayer = data.agent_player;
+            gameOver = false;
+            iterationCountEl.textContent = '0';
+            renderTree(null);
+            policyListEl.innerHTML = '';
+            agentStatusEl.textContent = '';
+            agentStatusEl.classList.remove('visible');
+            lastTreeData = null;
+
+            setStatus(data.message);
+            setTurnIndicator();
+            renderBoard(currentState);
+        }
+
+        async function handleCellClick(event) {
+            const action = parseInt(event.currentTarget.dataset.action, 10);
+            if (!sessionId || currentPlayer !== humanPlayer || gameOver) {
+                return;
+            }
+            if (!currentValidMoves || currentValidMoves[action] === 0) {
+                setStatus('Invalid move.');
+                return;
+            }
+
+            const res = await fetch('/api/player_move', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    session_id: sessionId,
+                    action,
+                }),
+            });
+
+            if (!res.ok) {
+                setStatus('Move rejected by server.');
+                return;
+            }
+            const data = await res.json();
+            currentState = data.state.matrix;
+            currentValidMoves = data.valid_moves.mask;
+            currentPlayer = data.current_player;
+
+            renderBoard(currentState);
+            if (data.terminated) {
+                gameOver = true;
+                setStatus(data.winner === 'human' ? 'You win! 🎉' : 'Draw game.');
+                setTurnIndicator();
+            } else {
+                setStatus('Agent is thinking...');
+                setTurnIndicator();
+                startAgentTurn();
+            }
+        }
+
+        function startAgentTurn() {
+            if (!sessionId) return;
+            stopAgentStream();
+            iterationCountEl.textContent = '0';
+            renderTree(null);
+            policyListEl.innerHTML = '';
+            agentStatusEl.textContent = '';
+            agentStatusEl.classList.remove('visible');
+            lastTreeData = null;
+
+            const searches = parseInt(searchSlider.value, 10);
+            eventSource = new EventSource(`/api/mcts_stream?session_id=${sessionId}&searches=${searches}`);
+            eventSource.addEventListener('update', handleSearchUpdate);
+            eventSource.addEventListener('final', handleSearchFinal);
+            eventSource.onerror = () => {
+                setStatus('Search interrupted.');
+                stopAgentStream();
+            };
+        }
+
+        function handleSearchUpdate(event) {
+            const data = JSON.parse(event.data);
+            iterationCountEl.textContent = data.iteration;
+            lastTreeData = data.tree;
+            renderTree(data.tree);
+            renderPolicy(data.action_probs);
+        }
+
+        function handleSearchFinal(event) {
+            const data = JSON.parse(event.data);
+            stopAgentStream();
+            currentState = data.state.matrix;
+            currentValidMoves = data.valid_moves.mask;
+            currentPlayer = data.current_player;
+            renderBoard(currentState);
+            renderPolicy(data.policy || []);
+
+            // Highlight selected action in tree
+            if (lastTreeData) {
+                renderTree(lastTreeData, data.action);
+            }
+
+            // Show prominent agent selection message
+            agentStatusEl.textContent = `🎯 Agent selected: ${data.action_desc}`;
+            agentStatusEl.classList.add('visible');
+
+            if (data.terminated) {
+                gameOver = true;
+                if (data.winner === 'agent') {
+                    setStatus('Agent wins. Try again!');
+                } else {
+                    setStatus('Draw game.');
+                }
+                setTurnIndicator();
+            } else {
+                setStatus('Your turn.');
+                setTurnIndicator();
+            }
+        }
+
+        searchSlider.addEventListener('input', () => {
+            searchValue.textContent = searchSlider.value;
+        });
+
+        gameSelect.addEventListener('change', () => {
+            currentGameKey = gameSelect.value;
+            startSession();
+        });
+
+        newGameBtn.addEventListener('click', () => {
+            startSession();
+        });
+
+        (async function init() {
+            await fetchGames();
+            searchValue.textContent = searchSlider.value;
+            await startSession();
+        })();
+    </script>
+</body>
+</html>

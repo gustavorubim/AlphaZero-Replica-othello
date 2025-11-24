@@ -1,0 +1,111 @@
+{
+  "global": {
+    "default_game": "connect_four",
+    "seed": 0,
+    "deterministic": false,
+    "tensorboard": {
+      "enabled": true,
+      "root": "runs"
+    },
+    "device": {
+      "mps_speedups": false,
+      "set_high_watermark": true,
+      "disable_inductor_autotune": true
+    }
+  },
+  "games": {
+    "connect_four": {
+      "num_res_blocks": 9,
+      "num_hidden_channels": 128,
+      "optimizer": {
+        "lr": 0.001,
+        "weight_decay": 0.0001
+      },
+      "args": {
+        "C": 2,
+        "num_searches": 60,
+        "num_iterations": 10,
+        "num_selfPlay_iterations": 500,
+        "num_parallel_games": 100,
+        "num_epochs": 8,
+        "batch_size": 128,
+        "temperature": 1.25,
+        "dirichlet_epsilon": 0.25,
+        "dirichlet_alpha": 0.3
+      }
+    },
+    "tic_tac_toe": {
+      "num_res_blocks": 6,
+      "num_hidden_channels": 96,
+      "optimizer": {
+        "lr": 0.001,
+        "weight_decay": 0.0001
+      },
+      "args": {
+        "C": 2.0,
+        "c_base": 19652,
+        "c_init": 1.25,
+        "num_searches": 96,
+        "num_iterations": 20,
+        "num_selfPlay_iterations": 512,
+        "num_parallel_games": 8,
+        "num_epochs": 6,
+        "batch_size": 128,
+        "temperature": 1.2,
+        "temperature_min": 0.15,
+        "temperature_decay_moves": 8,
+        "temperature_schedule": "step",
+        "temperature_argmax_threshold": 0.001,
+        "eval_temperature": 0.001,
+        "mode": "train",
+        "enable_resign": true,
+        "resign_threshold": -0.85,
+        "resign_min_visits": 20,
+        "resign_min_move": 5,
+        "resign_consecutive": 2,
+        "use_augmentation": true,
+        "augmentation_connect_four": false,
+        "augmentation_tictactoe": true,
+        "replay_buffer_size": 150000,
+        "value_loss_weight": 0.4,
+        "grad_clip_norm": 1.0,
+        "use_amp": false,
+        "use_compile": false,
+        "lr_schedule": "cosine",
+        "lr_step_epochs": 15,
+        "lr_gamma": 0.5,
+        "lr_eta_min": 1e-05,
+        "lr_warmup_epochs": 2,
+        "eval_enabled": true,
+        "eval_every": 4,
+        "eval_games": 30,
+        "eval_num_searches": 128,
+        "eval_improvement_margin": 0.0,
+        "eval_save_best": true,
+        "eval_best_model_path": "best_model_tic_tac_toe.pt",
+        "dirichlet_epsilon": 0.2,
+        "dirichlet_alpha": 0.3
+      }
+    },
+    "othello": {
+      "num_res_blocks": 12,
+      "num_hidden_channels": 160,
+      "optimizer": {
+        "lr": 0.001,
+        "weight_decay": 0.0002
+      },
+      "args": {
+        "C": 2.5,
+        "num_searches": 60,
+        "num_iterations": 10,
+        "num_selfPlay_iterations": 500,
+        "num_parallel_games": 100,
+        "num_epochs": 8,
+        "batch_size": 128,
+        "temperature": 1.25,
+        "dirichlet_epsilon": 0.25,
+        "dirichlet_alpha": 0.3
+      }
+    }
+  }
+}
