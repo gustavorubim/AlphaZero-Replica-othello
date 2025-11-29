@@ -2,6 +2,7 @@
 # IMPORTS & SETUP
 # ═══════════════════════════════════════════════════════════════════════════════
 
+import copy
 import numpy as np
 import torch
 import torch.nn as nn
@@ -15,12 +16,16 @@ import time
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Any
 from datetime import datetime
+from collections import deque
+
+from torch.utils.data import DataLoader, Dataset
 
 # Try to import tqdm for progress bars
 try:
     from tqdm import trange
 except ImportError:
-    trange = range
+    def trange(*args, **kwargs):
+        return range(*args)
 
 # Try to import TensorBoard
 try:
@@ -29,6 +34,13 @@ try:
 except ImportError:
     TENSORBOARD_AVAILABLE = False
     SummaryWriter = None
+
+# Optional numba acceleration for Othello
+try:
+    from numba import njit
+    NUMBA_AVAILABLE = True
+except ImportError:
+    NUMBA_AVAILABLE = False
 
 # Setup logger
 logger = logging.getLogger(__name__)
@@ -80,6 +92,66 @@ def format_time(seconds: float) -> str:
 def count_parameters(model: nn.Module) -> int:
     """Count total number of trainable parameters in model."""
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
+
+
+class ReplayDataset(Dataset):
+    """Simple dataset wrapper around a replay buffer (sequence of tuples)."""
+    def __init__(self, buffer: deque):
+        self.buffer = buffer
+
+    def __len__(self) -> int:
+        return len(self.buffer)
+
+    def __getitem__(self, idx: int):
+        return self.buffer[idx]
+
+
+def replay_collate(batch):
+    """Collate function to stack numpy samples into torch tensors."""
+    states, policies, values = zip(*batch)
+    states = torch.as_tensor(np.stack(states), dtype=torch.float32)
+    policies = torch.as_tensor(np.stack(policies), dtype=torch.float32)
+    values = torch.as_tensor(np.array(values, dtype=np.float32).reshape(-1, 1), dtype=torch.float32)
+    return states, policies, values
+
+
+if NUMBA_AVAILABLE:
+    _OTHELLO_DIRECTIONS = (
+        (-1, -1), (-1, 0), (-1, 1),
+        (0, -1),           (0, 1),
+        (1, -1),  (1, 0),  (1, 1),
+    )
+
+    @njit
+    def _othello_valid_moves_numba(state):
+        """
+        Numba-accelerated valid move computation for an 8x8 Othello board.
+        Expects perspective where current player is encoded as 1 and opponent as -1.
+        """
+        rows, cols = state.shape
+        pass_action = rows * cols
+        valid = np.zeros(pass_action + 1, dtype=np.uint8)
+
+        for row in range(rows):
+            for col in range(cols):
+                if state[row, col] != 0:
+                    continue
+                for dr, dc in _OTHELLO_DIRECTIONS:
+                    r = row + dr
+                    c = col + dc
+                    seen_opponent = False
+                    while 0 <= r < rows and 0 <= c < cols and state[r, c] == -1:
+                        seen_opponent = True
+                        r += dr
+                        c += dc
+                    if seen_opponent and 0 <= r < rows and 0 <= c < cols and state[r, c] == 1:
+                        idx = row * cols + col
+                        valid[idx] = 1
+                        break
+
+        if np.sum(valid[:pass_action]) == 0:
+            valid[pass_action] = 1
+        return valid
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -227,11 +299,12 @@ class ConnectFour:
 
 
 class Othello:
-    def __init__(self):
+    def __init__(self, use_numba: bool = True):
         self.row_count = 8
         self.column_count = 8
         self.pass_action = self.row_count * self.column_count
         self.action_size = self.pass_action + 1
+        self.use_numba = bool(NUMBA_AVAILABLE and use_numba)
         self.directions = [
             (-1, -1), (-1, 0), (-1, 1),
             (0, -1),           (0, 1),
@@ -283,6 +356,10 @@ class Othello:
         return state
     
     def get_valid_moves(self, state):
+        if self.use_numba:
+            # Numba path expects player=1 perspective
+            return _othello_valid_moves_numba(state.astype(np.int8, copy=False))
+
         valid = np.zeros(self.action_size, dtype=np.uint8)
         for row in range(self.row_count):
             for col in range(self.column_count):
@@ -457,12 +534,13 @@ class Node:
         return child
             
     def backpropagate(self, value):
-        self.value_sum += value
-        self.visit_count += 1
-        
-        value = self.game.get_opponent_value(value)
-        if self.parent is not None:
-            self.parent.backpropagate(value)  
+        node = self
+        current_value = value
+        while node is not None:
+            node.value_sum += current_value
+            node.visit_count += 1
+            current_value = node.game.get_opponent_value(current_value)
+            node = node.parent  
 
 
 class MCTS:
@@ -532,6 +610,7 @@ class AlphaZero:
         self.mcts = MCTS(game, args, model)
         self.use_amp = bool(self.args.get('use_amp', False) and self.model.device.type == 'cuda')
         self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp)
+        self.memory = deque(maxlen=self.args.get('memory_size', 100000))
         
     def selfPlay(self):
         memory = []
@@ -568,24 +647,30 @@ class AlphaZero:
             player = self.game.get_opponent(player)
                 
     def train(self, memory):
-        random.shuffle(memory)
-        for batchIdx in range(0, len(memory), self.args['batch_size']):
-            sample = memory[batchIdx:min(len(memory) - 1, batchIdx + self.args['batch_size'])] # Change to memory[batchIdx:batchIdx+self.args['batch_size']] in case of an error
-            state, policy_targets, value_targets = zip(*sample)
-            
-            state, policy_targets, value_targets = np.array(state), np.array(policy_targets), np.array(value_targets).reshape(-1, 1)
-            
-            state = torch.tensor(state, dtype=torch.float32, device=self.model.device)
-            policy_targets = torch.tensor(policy_targets, dtype=torch.float32, device=self.model.device)
-            value_targets = torch.tensor(value_targets, dtype=torch.float32, device=self.model.device)
-            
+        if len(memory) == 0:
+            return
+
+        loader = DataLoader(
+            ReplayDataset(memory),
+            batch_size=self.args['batch_size'],
+            shuffle=True,
+            num_workers=self.args.get('data_loader_workers', 0),
+            pin_memory=bool(self.args.get('pin_memory', True)),
+            collate_fn=replay_collate,
+        )
+
+        for state, policy_targets, value_targets in loader:
+            state = state.to(self.model.device, non_blocking=True)
+            policy_targets = policy_targets.to(self.model.device, non_blocking=True)
+            value_targets = value_targets.to(self.model.device, non_blocking=True)
+
             with torch.amp.autocast('cuda', enabled=self.use_amp):
                 out_policy, out_value = self.model(state)
-                
+
                 policy_loss = F.cross_entropy(out_policy, policy_targets)
                 value_loss = F.mse_loss(out_value, value_targets)
                 loss = policy_loss + value_loss
-            
+
             self.optimizer.zero_grad()
             if self.use_amp:
                 self.scaler.scale(loss).backward()
@@ -597,15 +682,13 @@ class AlphaZero:
     
     def learn(self):
         for iteration in range(self.args['num_iterations']):
-            memory = []
-            
             self.model.eval()
             for selfPlay_iteration in trange(self.args['num_selfplay_iterations']):
-                memory += self.selfPlay()
+                self.memory.extend(self.selfPlay())
                 
             self.model.train()
             for epoch in trange(self.args['num_epochs']):
-                self.train(memory)
+                self.train(self.memory)
             
             torch.save(self.model.state_dict(), f"model_{iteration}_{self.game}.pt")
             torch.save(self.optimizer.state_dict(), f"optimizer_{iteration}_{self.game}.pt")
@@ -634,9 +717,34 @@ class MCTSParallel:
 
             spg.root = Node(self.game, self.args, states[i], visit_count=1)
             spg.root.expand(spg_policy)
-        
+        max_batch = max(1, int(self.args.get('mcts_max_batch_size', len(spGames))))
+        async_mode = bool(self.args.get('mcts_async', False))
+
+        def _expand_pending(pending_items):
+            mapping_indices = [idx for idx, _ in pending_items]
+            states_batch = np.stack([spGames[idx].node.state for idx in mapping_indices])
+
+            with torch.amp.autocast('cuda', enabled=self.use_amp):
+                policy_logits, value_out = self.model(
+                    torch.tensor(self.game.get_encoded_state(states_batch), device=self.model.device)
+                )
+            policy_batch = torch.softmax(policy_logits, axis=1).cpu().numpy()
+            value_batch = value_out.cpu().numpy()
+
+            for local_idx, mapping_idx in enumerate(mapping_indices):
+                node = spGames[mapping_idx].node
+                spg_policy, spg_value = policy_batch[local_idx], float(value_batch[local_idx])
+
+                valid_moves = self.game.get_valid_moves(node.state)
+                spg_policy = normalize_policy(spg_policy, valid_moves)
+
+                node.expand(spg_policy)
+                node.backpropagate(spg_value)
+
         for search in range(self.args['num_searches']):
-            for spg in spGames:
+            pending = []
+
+            for idx, spg in enumerate(spGames):
                 spg.node = None
                 node = spg.root
 
@@ -648,31 +756,15 @@ class MCTSParallel:
                 
                 if is_terminal:
                     node.backpropagate(value)
-                    
                 else:
                     spg.node = node
-                    
-            expandable_spGames = [mappingIdx for mappingIdx in range(len(spGames)) if spGames[mappingIdx].node is not None]
-                    
-            if len(expandable_spGames) > 0:
-                states = np.stack([spGames[mappingIdx].node.state for mappingIdx in expandable_spGames])
-                
-                with torch.amp.autocast('cuda', enabled=self.use_amp):
-                    policy, value = self.model(
-                        torch.tensor(self.game.get_encoded_state(states), device=self.model.device)
-                    )
-                policy = torch.softmax(policy, axis=1).cpu().numpy()
-                value = value.cpu().numpy()
-                
-            for i, mappingIdx in enumerate(expandable_spGames):
-                node = spGames[mappingIdx].node
-                spg_policy, spg_value = policy[i], value[i]
+                    pending.append((idx, node))
+                    if async_mode and len(pending) >= max_batch:
+                        _expand_pending(pending)
+                        pending = []
 
-                valid_moves = self.game.get_valid_moves(node.state)
-                spg_policy = normalize_policy(spg_policy, valid_moves)
-
-                node.expand(spg_policy)
-                node.backpropagate(spg_value)
+            if pending:
+                _expand_pending(pending)
 
 
 class SPG:
@@ -694,6 +786,8 @@ class AlphaZeroParallel:
         self.writer = writer  # TensorBoard SummaryWriter
         self.use_amp = bool(self.args.get('use_amp', False) and self.model.device.type == 'cuda')
         self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp)
+        self.memory = deque(maxlen=self.args.get('memory_size', 100000))
+        self.best_model_state = copy.deepcopy(self.model.state_dict())
         
     def selfPlay(self):
         return_memory = []
@@ -780,22 +874,28 @@ class AlphaZeroParallel:
         return return_memory, stats
 
     def train(self, memory):
-        random.shuffle(memory)
+        if len(memory) == 0:
+            return {'loss': 0, 'policy_loss': 0, 'value_loss': 0, 'num_batches': 0}
+
+        loader = DataLoader(
+            ReplayDataset(memory),
+            batch_size=self.args['batch_size'],
+            shuffle=True,
+            num_workers=self.args.get('data_loader_workers', 0),
+            pin_memory=bool(self.args.get('pin_memory', True)),
+            collate_fn=replay_collate,
+            persistent_workers=bool(self.args.get('data_loader_workers', 0)),
+        )
 
         total_loss = 0
         total_policy_loss = 0
         total_value_loss = 0
         num_batches = 0
 
-        for batchIdx in range(0, len(memory), self.args['batch_size']):
-            sample = memory[batchIdx:min(len(memory), batchIdx + self.args['batch_size'])]
-            state, policy_targets, value_targets = zip(*sample)
-
-            state, policy_targets, value_targets = np.array(state), np.array(policy_targets), np.array(value_targets).reshape(-1, 1)
-
-            state = torch.tensor(state, dtype=torch.float32, device=self.model.device)
-            policy_targets = torch.tensor(policy_targets, dtype=torch.float32, device=self.model.device)
-            value_targets = torch.tensor(value_targets, dtype=torch.float32, device=self.model.device)
+        for state, policy_targets, value_targets in loader:
+            state = state.to(self.model.device, non_blocking=True)
+            policy_targets = policy_targets.to(self.model.device, non_blocking=True)
+            value_targets = value_targets.to(self.model.device, non_blocking=True)
 
             with torch.amp.autocast('cuda', enabled=self.use_amp):
                 out_policy, out_value = self.model(state)
@@ -827,6 +927,69 @@ class AlphaZeroParallel:
             'num_batches': num_batches
         }
 
+    @torch.no_grad()
+    def _play_arena_game(self, current_model, opponent_model, current_is_player_one=True):
+        """Play a single arena game; returns outcome from current_model perspective."""
+        arena_args = {**self.args, 'dirichlet_epsilon': 0.0}
+        mcts_current = MCTS(self.game, arena_args, current_model)
+        mcts_opponent = MCTS(self.game, arena_args, opponent_model)
+
+        state = self.game.get_initial_state()
+        player = 1
+        while True:
+            neutral_state = self.game.change_perspective(state, player)
+            action_probs = mcts_current.search(neutral_state) if ((player == 1) == current_is_player_one) else mcts_opponent.search(neutral_state)
+            action = int(np.argmax(action_probs))
+
+            state = self.game.get_next_state(state, action, player)
+            value, is_terminal = self.game.get_value_and_terminated(state, action, player)
+
+            if is_terminal:
+                player1_outcome = value if player == 1 else self.game.get_opponent_value(value)
+                return player1_outcome if current_is_player_one else self.game.get_opponent_value(player1_outcome)
+
+            player = self.game.get_opponent(player)
+
+    def _run_arena(self, num_games: int):
+        if num_games <= 0 or self.best_model_state is None:
+            return None
+
+        try:
+            opponent_model = copy.deepcopy(self.model).to(self.model.device)
+        except Exception:
+            num_res_blocks = len(getattr(self.model, "backBone", []))
+            # Extract hidden channels from the first conv layer in startBlock
+            start_block = getattr(self.model, "startBlock", None)
+            num_hidden = None
+            if start_block and isinstance(start_block[0], nn.Conv2d):
+                num_hidden = start_block[0].out_channels
+            opponent_model = ResNet(self.game, num_res_blocks, num_hidden or 128, self.model.device)
+        opponent_model.load_state_dict(self.best_model_state)
+        opponent_model.eval()
+        self.model.eval()
+
+        wins = draws = losses = 0
+        with torch.no_grad():
+            for game_idx in range(num_games):
+                current_is_first = (game_idx % 2 == 0)
+                outcome = self._play_arena_game(self.model, opponent_model, current_is_player_one=current_is_first)
+                if outcome > 0:
+                    wins += 1
+                elif outcome < 0:
+                    losses += 1
+                else:
+                    draws += 1
+
+        total = wins + draws + losses
+        return {
+            'wins': wins,
+            'draws': draws,
+            'losses': losses,
+            'win_rate': wins / total if total > 0 else 0.0,
+            'draw_rate': draws / total if total > 0 else 0.0,
+            'games': total,
+        }
+
     def learn(self, start_iteration=0):
         """
         Main training loop with comprehensive logging.
@@ -847,7 +1010,6 @@ class AlphaZeroParallel:
             logger.info(f"Self-play: Generating {self.args['num_selfplay_iterations']} games "
                        f"({self.args['num_parallel_games']} parallel)...")
 
-            memory = []
             all_stats = []
             selfplay_start_time = time.time()
 
@@ -857,7 +1019,7 @@ class AlphaZeroParallel:
             with trange(self.args['num_selfplay_iterations'], desc="Self-play games", unit="game") as pbar:
                 for _ in range(num_self_play_batches):
                     batch_memory, batch_stats = self.selfPlay()
-                    memory += batch_memory
+                    self.memory.extend(batch_memory)
                     all_stats.append(batch_stats)
                     # Each batch generates batch_stats['num_games'] games; update progress accordingly
                     pbar.update(batch_stats.get('num_games', self.args['num_parallel_games']))
@@ -884,7 +1046,7 @@ class AlphaZeroParallel:
             logger.info(f"  Avg game length: {avg_game_length:.1f} moves")
             logger.info(f"  Disc diff (P1 - P2): mean={avg_disc_diff:.2f}, std={disc_diff_std:.2f}")
             logger.info(f"  Policy entropy: {avg_policy_entropy:.3f}, valid moves avg: {avg_valid_moves:.2f}, pass rate: {pass_rate*100:.2f}%")
-            logger.info(f"Memory buffer: {len(memory):,} positions stored")
+            logger.info(f"Memory buffer: {len(self.memory):,} positions stored (max {self.memory.maxlen:,})")
 
             # TensorBoard logging for self-play
             if self.writer:
@@ -893,7 +1055,7 @@ class AlphaZeroParallel:
                 self.writer.add_scalar('selfplay/loss_rate', loss_rate, iteration)
                 self.writer.add_scalar('selfplay/avg_game_length', avg_game_length, iteration)
                 self.writer.add_scalar('selfplay/games_per_sec', games_per_sec, iteration)
-                self.writer.add_scalar('selfplay/memory_size', len(memory), iteration)
+                self.writer.add_scalar('selfplay/memory_size', len(self.memory), iteration)
                 self.writer.add_scalar('selfplay/policy_entropy', avg_policy_entropy, iteration)
                 self.writer.add_scalar('selfplay/avg_valid_moves', avg_valid_moves, iteration)
                 self.writer.add_scalar('selfplay/pass_rate', pass_rate, iteration)
@@ -904,7 +1066,7 @@ class AlphaZeroParallel:
                 self.writer.flush()  # Flush to disk immediately
 
             # ============ Training Phase ============
-            logger.info(f"Training: {self.args['num_epochs']} epochs over {len(memory):,} samples")
+            logger.info(f"Training: {self.args['num_epochs']} epochs over {len(self.memory):,} samples")
 
             training_start_time = time.time()
             self.model.train()
@@ -912,10 +1074,10 @@ class AlphaZeroParallel:
             for epoch in trange(self.args['num_epochs'], desc="Training"):
                 epoch_start_time = time.time()
 
-                loss_dict = self.train(memory)
+                loss_dict = self.train(self.memory)
 
                 epoch_time = time.time() - epoch_start_time
-                samples_per_sec = len(memory) / epoch_time if epoch_time > 0 else 0
+                samples_per_sec = len(self.memory) / epoch_time if epoch_time > 0 else 0
 
                 logger.info(f"  Epoch {epoch + 1}/{self.args['num_epochs']} - "
                            f"Loss: {loss_dict['loss']:.4f} (policy={loss_dict['policy_loss']:.4f}, "
@@ -933,6 +1095,29 @@ class AlphaZeroParallel:
                     self.writer.flush()  # Flush to disk immediately
 
             training_time = time.time() - training_start_time
+
+            # ============ Arena Evaluation ============
+            arena_result = None
+            if self.args.get('arena_games', 0) > 0 and ((iteration + 1) % self.args.get('arena_interval', 1) == 0):
+                logger.info(f"Arena: evaluating current model vs best over {self.args['arena_games']} games...")
+                arena_result = self._run_arena(self.args['arena_games'])
+                if arena_result:
+                    logger.info(f"Arena result: win_rate={arena_result['win_rate']*100:.1f}% "
+                                f"(W/D/L {arena_result['wins']}/{arena_result['draws']}/{arena_result['losses']})")
+                    if arena_result['win_rate'] >= self.args.get('arena_win_rate', 0.55):
+                        logger.info("Arena acceptance threshold met; updating best model.")
+                        self.best_model_state = copy.deepcopy(self.model.state_dict())
+                    else:
+                        logger.info("Arena threshold not met; reverting to previous best model for next iteration.")
+                        self.model.load_state_dict(self.best_model_state)
+                else:
+                    logger.info("Arena skipped (no baseline available).")
+                if self.writer and arena_result:
+                    self.writer.add_scalar('arena/win_rate', arena_result['win_rate'], iteration)
+                    self.writer.add_scalar('arena/wins', arena_result['wins'], iteration)
+                    self.writer.add_scalar('arena/draws', arena_result['draws'], iteration)
+                    self.writer.add_scalar('arena/losses', arena_result['losses'], iteration)
+                    self.writer.flush()
 
             # ============ Checkpoint Saving ============
             model_path = f"model_{iteration}_{self.game}.pt"
@@ -958,7 +1143,7 @@ class AlphaZeroParallel:
             if self.writer:
                 self.writer.add_scalar('system/iteration_time_sec', iter_time, iteration)
                 self.writer.add_scalar('system/training_time_sec', training_time, iteration)
-                self.writer.add_scalar('system/memory_buffer_mb', len(memory) * 48 / (1024 * 1024), iteration)
+                self.writer.add_scalar('system/memory_buffer_mb', len(self.memory) * 48 / (1024 * 1024), iteration)
                 self.writer.flush()  # Flush to disk immediately
 
         logger.info(f"\n{'='*70}")
@@ -983,6 +1168,15 @@ def _normalize_config_keys(config: Dict[str, Any]) -> Dict[str, Any]:
     config.setdefault('use_amp', False)
     config.setdefault('use_compile', False)
     config.setdefault('cudnn_benchmark', False)
+    config.setdefault('pin_memory', True)
+    config.setdefault('memory_size', 100000)
+    config.setdefault('data_loader_workers', 0)
+    config.setdefault('mcts_async', False)
+    config.setdefault('mcts_max_batch_size', config.get('num_parallel_games', 1))
+    config.setdefault('use_numba_othello', True)
+    config.setdefault('arena_games', 0)
+    config.setdefault('arena_interval', 1)
+    config.setdefault('arena_win_rate', 0.55)
     return config
 
 
@@ -1056,6 +1250,14 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'use_amp': False,
             'use_compile': False,
             'cudnn_benchmark': False,
+            'memory_size': 100000,
+            'data_loader_workers': 0,
+            'pin_memory': True,
+            'mcts_max_batch_size': 8,
+            'mcts_async': False,
+            'arena_games': 0,
+            'arena_interval': 1,
+            'arena_win_rate': 0.55,
         }
     elif game_name == "othello":
         return {
@@ -1079,6 +1281,15 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'use_amp': False,
             'use_compile': False,
             'cudnn_benchmark': False,
+            'use_numba_othello': True,
+            'memory_size': 200000,
+            'data_loader_workers': 2,
+            'pin_memory': True,
+            'mcts_max_batch_size': 64,
+            'mcts_async': False,
+            'arena_games': 20,
+            'arena_interval': 1,
+            'arena_win_rate': 0.55,
         }
     else:  # connect_four
         return {
@@ -1102,6 +1313,14 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'use_amp': False,
             'use_compile': False,
             'cudnn_benchmark': False,
+            'memory_size': 150000,
+            'data_loader_workers': 2,
+            'pin_memory': True,
+            'mcts_max_batch_size': 64,
+            'mcts_async': False,
+            'arena_games': 20,
+            'arena_interval': 1,
+            'arena_win_rate': 0.55,
         }
 
 
@@ -1152,6 +1371,14 @@ def parse_args() -> argparse.Namespace:
                        help='Training batch size')
     parser.add_argument('--temperature', type=float,
                        help='Action selection temperature')
+    parser.add_argument('--memory-size', type=int, dest='memory_size',
+                       help='Replay buffer size')
+    parser.add_argument('--data-loader-workers', type=int, dest='data_loader_workers',
+                       help='Number of DataLoader workers')
+    parser.add_argument('--pin-memory', dest='pin_memory', action='store_true', default=None,
+                       help='Enable DataLoader pin_memory')
+    parser.add_argument('--no-pin-memory', dest='pin_memory', action='store_false',
+                       help='Disable DataLoader pin_memory')
 
     # Performance toggles
     parser.add_argument('--use-amp', dest='use_amp', action='store_true',
@@ -1164,6 +1391,16 @@ def parse_args() -> argparse.Namespace:
                        help='Disable torch.compile on the model')
     parser.add_argument('--cudnn-benchmark', dest='cudnn_benchmark', action='store_true',
                        help='Enable cudnn.benchmark for faster convolutions on fixed input sizes')
+    parser.add_argument('--mcts-async', dest='mcts_async', action='store_true', default=None,
+                       help='Enable async-ready batching inside parallel MCTS')
+    parser.add_argument('--no-mcts-async', dest='mcts_async', action='store_false',
+                       help='Disable async-ready batching inside parallel MCTS')
+    parser.add_argument('--mcts-max-batch-size', type=int, dest='mcts_max_batch_size',
+                       help='Max batch size for leaf expansions in parallel MCTS')
+    parser.add_argument('--use-numba-othello', dest='use_numba_othello', action='store_true', default=None,
+                       help='Enable numba fast-path for Othello move generation')
+    parser.add_argument('--no-numba-othello', dest='use_numba_othello', action='store_false',
+                       help='Disable numba fast-path for Othello move generation')
 
     # System
     parser.add_argument('--device', type=str, default='auto',
@@ -1188,6 +1425,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument('--no-tensorboard', dest='tensorboard_enabled',
                        action='store_false',
                        help='Disable TensorBoard logging')
+    parser.add_argument('--arena-games', type=int,
+                       help='Number of arena games between current and best model')
+    parser.add_argument('--arena-interval', type=int,
+                       help='Run arena every N iterations')
+    parser.add_argument('--arena-win-rate', type=float,
+                       help='Win-rate threshold to accept new model')
 
     return parser.parse_args()
 
@@ -1239,7 +1482,7 @@ def main():
     if config['game_name'] == 'tic_tac_toe':
         game = TicTacToe()
     elif config['game_name'] == 'othello':
-        game = Othello()
+        game = Othello(use_numba=config.get('use_numba_othello', True))
     else:
         game = ConnectFour()
 
@@ -1301,6 +1544,14 @@ def main():
         'dirichlet_alpha': config['dirichlet_alpha'],
         'use_amp': config.get('use_amp', False),
         'cudnn_benchmark': config.get('cudnn_benchmark', False),
+        'memory_size': config.get('memory_size', 100000),
+        'data_loader_workers': config.get('data_loader_workers', 0),
+        'pin_memory': config.get('pin_memory', True),
+        'mcts_max_batch_size': config.get('mcts_max_batch_size', config.get('num_parallel_games', 1)),
+        'mcts_async': config.get('mcts_async', False),
+        'arena_games': config.get('arena_games', 0),
+        'arena_interval': config.get('arena_interval', 1),
+        'arena_win_rate': config.get('arena_win_rate', 0.55),
     }
 
     logger.info("Hyperparameters:")
@@ -1309,6 +1560,8 @@ def main():
     logger.info(f"  MCTS searches: {training_args['num_searches']}")
     logger.info(f"  Training: {training_args['num_epochs']} epochs, batch_size={training_args['batch_size']}")
     logger.info(f"  Temperature: {training_args['temperature']}")
+    logger.info(f"  Replay buffer: {training_args['memory_size']:,} | DataLoader workers: {training_args['data_loader_workers']} | pin_memory: {training_args['pin_memory']}")
+    logger.info(f"  Arena: games={training_args['arena_games']}, interval={training_args['arena_interval']}, accept if win_rate>={training_args['arena_win_rate']*100:.1f}%")
     logger.info(f"  AMP: {'on' if training_args['use_amp'] else 'off'}; compile: {'on' if config.get('use_compile', False) else 'off'}; cudnn.benchmark: {'on' if training_args['cudnn_benchmark'] else 'off'}")
 
     # Setup TensorBoard
