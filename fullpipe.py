@@ -703,6 +703,10 @@ class AlphaZeroParallel:
         # Track game statistics
         game_lengths = []
         game_outcomes = []  # 1=win, 0=draw for player 1
+        disc_diffs = []
+        policy_entropies = []
+        valid_move_counts = []
+        pass_moves = 0
         
         while len(spGames) > 0:
             states = np.stack([spg.state for spg in spGames])
@@ -718,13 +722,20 @@ class AlphaZeroParallel:
                     action_probs[child.action_taken] = child.visit_count
                 action_probs /= np.sum(action_probs)
 
+                # Track exploration stats
+                entropy = -np.sum(action_probs * np.log(action_probs + 1e-12))
+                policy_entropies.append(entropy)
+
                 spg.memory.append((spg.root.state, action_probs, player))
 
                 temperature_action_probs = action_probs ** (1 / self.args['temperature'])
                 valid_moves = self.game.get_valid_moves(spg.root.state)
                 temperature_action_probs = normalize_policy(temperature_action_probs, valid_moves)
+                valid_move_counts.append(np.sum(valid_moves))
 
                 action = np.random.choice(self.game.action_size, p=temperature_action_probs)
+                if hasattr(self.game, "pass_action") and action == self.game.pass_action:
+                    pass_moves += 1
 
                 spg.state = self.game.get_next_state(spg.state, action, player)
 
@@ -733,6 +744,8 @@ class AlphaZeroParallel:
                 if is_terminal:
                     # Track game statistics
                     game_lengths.append(len(spg.memory))
+                    disc_diff = float(np.sum(spg.state == 1) - np.sum(spg.state == -1))
+                    disc_diffs.append(disc_diff)
                     # value is from perspective of last player, convert to player 1
                     p1_outcome = value if player == 1 else self.game.get_opponent_value(value)
                     game_outcomes.append(p1_outcome)
@@ -754,9 +767,15 @@ class AlphaZeroParallel:
             'game_outcomes': game_outcomes,
             'num_games': len(game_outcomes),
             'avg_game_length': np.mean(game_lengths) if game_lengths else 0,
+            'avg_disc_diff': float(np.mean(disc_diffs)) if disc_diffs else 0.0,
+            'disc_diff_std': float(np.std(disc_diffs)) if disc_diffs else 0.0,
             'win_rate': np.mean([1 for o in game_outcomes if o == 1]) if game_outcomes else 0,
             'draw_rate': np.mean([1 for o in game_outcomes if o == 0]) if game_outcomes else 0,
             'loss_rate': np.mean([1 for o in game_outcomes if o == -1]) if game_outcomes else 0,
+            'avg_policy_entropy': float(np.mean(policy_entropies)) if policy_entropies else 0.0,
+            'avg_valid_moves': float(np.mean(valid_move_counts)) if valid_move_counts else 0.0,
+            'pass_rate': float(pass_moves / len(policy_entropies)) if policy_entropies else 0.0,
+            'total_moves': len(policy_entropies),
         }
         return return_memory, stats
 
@@ -848,15 +867,23 @@ class AlphaZeroParallel:
             # Aggregate self-play statistics
             total_games = sum(s['num_games'] for s in all_stats)
             avg_game_length = np.mean([s['avg_game_length'] for s in all_stats])
+            avg_disc_diff = np.mean([s['avg_disc_diff'] for s in all_stats]) if all_stats else 0.0
+            disc_diff_std = np.mean([s['disc_diff_std'] for s in all_stats]) if all_stats else 0.0
             win_rate = np.mean([s['win_rate'] for s in all_stats])
             draw_rate = np.mean([s['draw_rate'] for s in all_stats])
             loss_rate = np.mean([s['loss_rate'] for s in all_stats])
+            avg_policy_entropy = np.mean([s['avg_policy_entropy'] for s in all_stats]) if all_stats else 0.0
+            avg_valid_moves = np.mean([s['avg_valid_moves'] for s in all_stats]) if all_stats else 0.0
+            pass_rate = np.mean([s['pass_rate'] for s in all_stats]) if all_stats else 0.0
+            total_moves = np.sum([s.get('total_moves', 0) for s in all_stats])
             games_per_sec = total_games / selfplay_time if selfplay_time > 0 else 0
 
             logger.info(f"Self-play completed: {total_games} games in {format_time(selfplay_time)} "
                        f"({games_per_sec:.1f} games/sec)")
             logger.info(f"  Outcomes: Win={win_rate*100:.1f}%, Draw={draw_rate*100:.1f}%, Loss={loss_rate*100:.1f}%")
             logger.info(f"  Avg game length: {avg_game_length:.1f} moves")
+            logger.info(f"  Disc diff (P1 - P2): mean={avg_disc_diff:.2f}, std={disc_diff_std:.2f}")
+            logger.info(f"  Policy entropy: {avg_policy_entropy:.3f}, valid moves avg: {avg_valid_moves:.2f}, pass rate: {pass_rate*100:.2f}%")
             logger.info(f"Memory buffer: {len(memory):,} positions stored")
 
             # TensorBoard logging for self-play
@@ -867,6 +894,12 @@ class AlphaZeroParallel:
                 self.writer.add_scalar('selfplay/avg_game_length', avg_game_length, iteration)
                 self.writer.add_scalar('selfplay/games_per_sec', games_per_sec, iteration)
                 self.writer.add_scalar('selfplay/memory_size', len(memory), iteration)
+                self.writer.add_scalar('selfplay/policy_entropy', avg_policy_entropy, iteration)
+                self.writer.add_scalar('selfplay/avg_valid_moves', avg_valid_moves, iteration)
+                self.writer.add_scalar('selfplay/pass_rate', pass_rate, iteration)
+                self.writer.add_scalar('selfplay/disc_diff_mean', avg_disc_diff, iteration)
+                self.writer.add_scalar('selfplay/disc_diff_std', disc_diff_std, iteration)
+                self.writer.add_scalar('selfplay/total_moves', total_moves, iteration)
                 self.writer.add_scalar('system/selfplay_time_sec', selfplay_time, iteration)
                 self.writer.flush()  # Flush to disk immediately
 
