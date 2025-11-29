@@ -470,14 +470,16 @@ class MCTS:
         self.game = game
         self.args = args
         self.model = model
+        self.use_amp = bool(args.get('use_amp', False) and self.model.device.type == 'cuda')
         
     @torch.no_grad()
     def search(self, state):
         root = Node(self.game, self.args, state, visit_count=1)
         
-        policy, _ = self.model(
-            torch.tensor(self.game.get_encoded_state(state), device=self.model.device).unsqueeze(0)
-        )
+        with torch.amp.autocast('cuda', enabled=self.use_amp):
+            policy, _ = self.model(
+                torch.tensor(self.game.get_encoded_state(state), device=self.model.device).unsqueeze(0)
+            )
         policy = torch.softmax(policy, axis=1).squeeze(0).cpu().numpy()
         policy = (1 - self.args['dirichlet_epsilon']) * policy + self.args['dirichlet_epsilon'] \
             * np.random.dirichlet([self.args['dirichlet_alpha']] * self.game.action_size)
@@ -496,9 +498,10 @@ class MCTS:
             value = self.game.get_opponent_value(value)
             
             if not is_terminal:
-                policy, value = self.model(
-                    torch.tensor(self.game.get_encoded_state(node.state), device=self.model.device).unsqueeze(0)
-                )
+                with torch.amp.autocast('cuda', enabled=self.use_amp):
+                    policy, value = self.model(
+                        torch.tensor(self.game.get_encoded_state(node.state), device=self.model.device).unsqueeze(0)
+                    )
                 policy = torch.softmax(policy, axis=1).squeeze(0).cpu().numpy()
                 valid_moves = self.game.get_valid_moves(node.state)
                 policy = normalize_policy(policy, valid_moves)
@@ -527,6 +530,8 @@ class AlphaZero:
         self.game = game
         self.args = args
         self.mcts = MCTS(game, args, model)
+        self.use_amp = bool(self.args.get('use_amp', False) and self.model.device.type == 'cuda')
+        self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp)
         
     def selfPlay(self):
         memory = []
@@ -574,22 +579,28 @@ class AlphaZero:
             policy_targets = torch.tensor(policy_targets, dtype=torch.float32, device=self.model.device)
             value_targets = torch.tensor(value_targets, dtype=torch.float32, device=self.model.device)
             
-            out_policy, out_value = self.model(state)
-            
-            policy_loss = F.cross_entropy(out_policy, policy_targets)
-            value_loss = F.mse_loss(out_value, value_targets)
-            loss = policy_loss + value_loss
+            with torch.amp.autocast('cuda', enabled=self.use_amp):
+                out_policy, out_value = self.model(state)
+                
+                policy_loss = F.cross_entropy(out_policy, policy_targets)
+                value_loss = F.mse_loss(out_value, value_targets)
+                loss = policy_loss + value_loss
             
             self.optimizer.zero_grad()
-            loss.backward()
-            self.optimizer.step()
+            if self.use_amp:
+                self.scaler.scale(loss).backward()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                loss.backward()
+                self.optimizer.step()
     
     def learn(self):
         for iteration in range(self.args['num_iterations']):
             memory = []
             
             self.model.eval()
-            for selfPlay_iteration in trange(self.args['num_selfPlay_iterations']):
+            for selfPlay_iteration in trange(self.args['num_selfplay_iterations']):
                 memory += self.selfPlay()
                 
             self.model.train()
@@ -604,12 +615,14 @@ class MCTSParallel:
         self.game = game
         self.args = args
         self.model = model
+        self.use_amp = bool(args.get('use_amp', False) and self.model.device.type == 'cuda')
         
     @torch.no_grad()
     def search(self, states, spGames):
-        policy, _ = self.model(
-            torch.tensor(self.game.get_encoded_state(states), device=self.model.device)
-        )
+        with torch.amp.autocast('cuda', enabled=self.use_amp):
+            policy, _ = self.model(
+                torch.tensor(self.game.get_encoded_state(states), device=self.model.device)
+            )
         policy = torch.softmax(policy, axis=1).cpu().numpy()
         policy = (1 - self.args['dirichlet_epsilon']) * policy + self.args['dirichlet_epsilon'] \
             * np.random.dirichlet([self.args['dirichlet_alpha']] * self.game.action_size, size=policy.shape[0])
@@ -644,9 +657,10 @@ class MCTSParallel:
             if len(expandable_spGames) > 0:
                 states = np.stack([spGames[mappingIdx].node.state for mappingIdx in expandable_spGames])
                 
-                policy, value = self.model(
-                    torch.tensor(self.game.get_encoded_state(states), device=self.model.device)
-                )
+                with torch.amp.autocast('cuda', enabled=self.use_amp):
+                    policy, value = self.model(
+                        torch.tensor(self.game.get_encoded_state(states), device=self.model.device)
+                    )
                 policy = torch.softmax(policy, axis=1).cpu().numpy()
                 value = value.cpu().numpy()
                 
@@ -678,6 +692,8 @@ class AlphaZeroParallel:
         self.args = args
         self.mcts = MCTSParallel(game, args, model)
         self.writer = writer  # TensorBoard SummaryWriter
+        self.use_amp = bool(self.args.get('use_amp', False) and self.model.device.type == 'cuda')
+        self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp)
         
     def selfPlay(self):
         return_memory = []
@@ -762,15 +778,21 @@ class AlphaZeroParallel:
             policy_targets = torch.tensor(policy_targets, dtype=torch.float32, device=self.model.device)
             value_targets = torch.tensor(value_targets, dtype=torch.float32, device=self.model.device)
 
-            out_policy, out_value = self.model(state)
+            with torch.amp.autocast('cuda', enabled=self.use_amp):
+                out_policy, out_value = self.model(state)
 
-            policy_loss = F.cross_entropy(out_policy, policy_targets)
-            value_loss = F.mse_loss(out_value, value_targets)
-            loss = policy_loss + value_loss
+                policy_loss = F.cross_entropy(out_policy, policy_targets)
+                value_loss = F.mse_loss(out_value, value_targets)
+                loss = policy_loss + value_loss
 
             self.optimizer.zero_grad()
-            loss.backward()
-            self.optimizer.step()
+            if self.use_amp:
+                self.scaler.scale(loss).backward()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                loss.backward()
+                self.optimizer.step()
 
             # Track losses
             total_loss += loss.item()
@@ -803,7 +825,7 @@ class AlphaZeroParallel:
             logger.info(f"{'='*70}")
 
             # ============ Self-Play Phase ============
-            logger.info(f"Self-play: Generating {self.args['num_selfPlay_iterations']} games "
+            logger.info(f"Self-play: Generating {self.args['num_selfplay_iterations']} games "
                        f"({self.args['num_parallel_games']} parallel)...")
 
             memory = []
@@ -811,12 +833,15 @@ class AlphaZeroParallel:
             selfplay_start_time = time.time()
 
             self.model.eval()
-            num_self_play_batches = self.args['num_selfPlay_iterations'] // self.args['num_parallel_games']
+            num_self_play_batches = self.args['num_selfplay_iterations'] // self.args['num_parallel_games']
 
-            for selfPlay_iteration in trange(num_self_play_batches, desc="Self-play"):
-                batch_memory, batch_stats = self.selfPlay()
-                memory += batch_memory
-                all_stats.append(batch_stats)
+            with trange(self.args['num_selfplay_iterations'], desc="Self-play games", unit="game") as pbar:
+                for _ in range(num_self_play_batches):
+                    batch_memory, batch_stats = self.selfPlay()
+                    memory += batch_memory
+                    all_stats.append(batch_stats)
+                    # Each batch generates batch_stats['num_games'] games; update progress accordingly
+                    pbar.update(batch_stats.get('num_games', self.args['num_parallel_games']))
 
             selfplay_time = time.time() - selfplay_start_time
 
@@ -912,6 +937,22 @@ class AlphaZeroParallel:
 # CONFIGURATION & MAIN
 # ═══════════════════════════════════════════════════════════════════════════════
 
+def _normalize_config_keys(config: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalize legacy config keys to snake_case used in argparse."""
+    key_map = {
+        'num_selfPlay_iterations': 'num_selfplay_iterations',
+    }
+    for old, new in key_map.items():
+        if old in config and new not in config:
+            config[new] = config.pop(old)
+
+    # Ensure toggles exist
+    config.setdefault('use_amp', False)
+    config.setdefault('use_compile', False)
+    config.setdefault('cudnn_benchmark', False)
+    return config
+
+
 def load_config(config_path: str = "config.json", game_name: str = "connect_four") -> Dict[str, Any]:
     """
     Load configuration from JSON file.
@@ -942,6 +983,8 @@ def load_config(config_path: str = "config.json", game_name: str = "connect_four
         # Add all args from game config
         result.update(game_config['args'])
 
+        result = _normalize_config_keys(result)
+
         # Add global settings
         result['tensorboard_enabled'] = config['global']['tensorboard']['enabled']
         result['tensorboard_root'] = config['global']['tensorboard']['root']
@@ -968,7 +1011,7 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'C': 2.0,
             'num_searches': 96,
             'num_iterations': 20,
-            'num_selfPlay_iterations': 512,
+            'num_selfplay_iterations': 512,
             'num_parallel_games': 8,
             'num_epochs': 6,
             'batch_size': 128,
@@ -977,6 +1020,9 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'dirichlet_alpha': 0.3,
             'tensorboard_enabled': True,
             'tensorboard_root': 'runs',
+            'use_amp': False,
+            'use_compile': False,
+            'cudnn_benchmark': False,
         }
     elif game_name == "othello":
         return {
@@ -986,17 +1032,20 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'learning_rate': 0.001,
             'weight_decay': 0.0002,
             'C': 2.5,
-            'num_searches': 160,
-            'num_iterations': 40,
-            'num_selfPlay_iterations': 2000,
-            'num_parallel_games': 32,
+            'num_searches': 30,
+            'num_iterations': 10,
+            'num_selfplay_iterations': 500,
+            'num_parallel_games': 100,
             'num_epochs': 8,
-            'batch_size': 256,
-            'temperature': 1.05,
-            'dirichlet_epsilon': 0.15,
+            'batch_size': 128,
+            'temperature': 1.25,
+            'dirichlet_epsilon': 0.25,
             'dirichlet_alpha': 0.3,
             'tensorboard_enabled': True,
             'tensorboard_root': 'runs',
+            'use_amp': False,
+            'use_compile': False,
+            'cudnn_benchmark': False,
         }
     else:  # connect_four
         return {
@@ -1007,16 +1056,19 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'weight_decay': 0.00025,
             'C': 2.5,
             'num_searches': 256,
-            'num_iterations': 60,
-            'num_selfPlay_iterations': 4096,
-            'num_parallel_games': 24,
+            'num_iterations': 10,
+            'num_selfplay_iterations': 500,
+            'num_parallel_games': 100,
             'num_epochs': 8,
-            'batch_size': 512,
-            'temperature': 0.95,
-            'dirichlet_epsilon': 0.1,
+            'batch_size': 128,
+            'temperature': 1.25,
+            'dirichlet_epsilon': 0.25,
             'dirichlet_alpha': 0.3,
             'tensorboard_enabled': True,
             'tensorboard_root': 'runs',
+            'use_amp': False,
+            'use_compile': False,
+            'cudnn_benchmark': False,
         }
 
 
@@ -1057,7 +1109,7 @@ def parse_args() -> argparse.Namespace:
     # Training parameters
     parser.add_argument('--num-iterations', type=int,
                        help='Total number of training iterations')
-    parser.add_argument('--num-selfplay-iterations', type=int,
+    parser.add_argument('--num-selfplay-iterations', type=int, dest='num_selfplay_iterations',
                        help='Number of self-play games per iteration')
     parser.add_argument('--num-parallel-games', type=int,
                        help='Number of parallel self-play games')
@@ -1067,6 +1119,18 @@ def parse_args() -> argparse.Namespace:
                        help='Training batch size')
     parser.add_argument('--temperature', type=float,
                        help='Action selection temperature')
+
+    # Performance toggles
+    parser.add_argument('--use-amp', dest='use_amp', action='store_true',
+                       help='Enable mixed-precision (AMP) for training/inference')
+    parser.add_argument('--no-amp', dest='use_amp', action='store_false',
+                       help='Disable mixed-precision (AMP)')
+    parser.add_argument('--use-compile', dest='use_compile', action='store_true',
+                       help='Enable torch.compile on the model')
+    parser.add_argument('--no-compile', dest='use_compile', action='store_false',
+                       help='Disable torch.compile on the model')
+    parser.add_argument('--cudnn-benchmark', dest='cudnn_benchmark', action='store_true',
+                       help='Enable cudnn.benchmark for faster convolutions on fixed input sizes')
 
     # System
     parser.add_argument('--device', type=str, default='auto',
@@ -1136,6 +1200,8 @@ def main():
         if value is not None and key in config:
             config[key] = value
 
+    config = _normalize_config_keys(config)
+
     # Create game instance
     if config['game_name'] == 'tic_tac_toe':
         game = TicTacToe()
@@ -1156,6 +1222,10 @@ def main():
     if device.type == 'cuda':
         logger.info(f"  GPU: {torch.cuda.get_device_name(0)}")
         logger.info(f"  Memory: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f}GB")
+        if config.get('cudnn_benchmark', False):
+            torch.backends.cudnn.benchmark = True
+            torch.backends.cudnn.deterministic = False
+            logger.info("  cudnn.benchmark: enabled")
 
     # Create model
     model = ResNet(
@@ -1164,6 +1234,12 @@ def main():
         config['num_hidden_channels'],
         device
     )
+    if config.get('use_compile', False):
+        try:
+            model = torch.compile(model)
+            logger.info("Model compiled with torch.compile()")
+        except Exception as e:
+            logger.warning(f"torch.compile failed, continuing without compile: {e}")
 
     param_count = count_parameters(model)
     logger.info(f"Model: ResNet(res_blocks={config['num_res_blocks']}, "
@@ -1183,21 +1259,24 @@ def main():
         'C': config['C'],
         'num_searches': config['num_searches'],
         'num_iterations': config['num_iterations'],
-        'num_selfPlay_iterations': config['num_selfPlay_iterations'],
+        'num_selfplay_iterations': config.get('num_selfplay_iterations', config.get('num_selfPlay_iterations')),
         'num_parallel_games': config['num_parallel_games'],
         'num_epochs': config['num_epochs'],
         'batch_size': config['batch_size'],
         'temperature': config['temperature'],
         'dirichlet_epsilon': config['dirichlet_epsilon'],
         'dirichlet_alpha': config['dirichlet_alpha'],
+        'use_amp': config.get('use_amp', False),
+        'cudnn_benchmark': config.get('cudnn_benchmark', False),
     }
 
     logger.info("Hyperparameters:")
     logger.info(f"  Iterations: {training_args['num_iterations']}")
-    logger.info(f"  Self-play games: {training_args['num_selfPlay_iterations']} ({training_args['num_parallel_games']} parallel)")
+    logger.info(f"  Self-play games: {training_args['num_selfplay_iterations']} ({training_args['num_parallel_games']} parallel)")
     logger.info(f"  MCTS searches: {training_args['num_searches']}")
     logger.info(f"  Training: {training_args['num_epochs']} epochs, batch_size={training_args['batch_size']}")
     logger.info(f"  Temperature: {training_args['temperature']}")
+    logger.info(f"  AMP: {'on' if training_args['use_amp'] else 'off'}; compile: {'on' if config.get('use_compile', False) else 'off'}; cudnn.benchmark: {'on' if training_args['cudnn_benchmark'] else 'off'}")
 
     # Setup TensorBoard
     writer = None
