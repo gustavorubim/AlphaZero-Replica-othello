@@ -10,8 +10,11 @@ An advanced implementation of the AlphaZero algorithm for classic board games, b
 - **Monolithic & Understandable**: The core logic is contained within `fullpipe.py`, making it easy to follow the entire pipeline from game logic to training.
 - **Pluggable Games**: Easily switch between `TicTacToe`, `ConnectFour`, and `Othello`.
 - **Parallel Self-Play**: Accelerates data generation by running multiple games in parallel.
-- **Configurable**: Almost every hyperparameter can be controlled via environment variables.
+- **Replay Buffer & DataLoader**: Fixed-size replay buffer with pinned-memory DataLoader keeps GPU fed.
+- **Configurable**: Almost every hyperparameter can be controlled via `config.json` or CLI args.
 - **PyTorch Native**: Leverages modern PyTorch features like `torch.compile()` and Automatic Mixed Precision (AMP) for performance.
+- **Othello Acceleration**: Optional numba fast-path for valid move generation.
+- **Arena Gating**: Optional self-play vs. best-model gate to avoid regressions.
 - **Web UI**: Play against your trained models using a simple Flask-based web interface (`app.py`).
 
 ## Architecture Overview
@@ -121,6 +124,18 @@ The main training script is `fullpipe.py`. Configuration is managed through `con
     python fullpipe.py --game connect_four --num-iterations 50 --batch-size 1024
     ```
 
+-   To tweak performance switches:
+    ```bash
+    # Enable AMP + torch.compile
+    python fullpipe.py --game connect_four --use-amp --use-compile
+
+    # Use async MCTS batching with a larger leaf batch
+    python fullpipe.py --game othello --mcts-async --mcts-max-batch-size 64
+
+    # Increase replay buffer and dataloader workers
+    python fullpipe.py --game connect_four --memory-size 200000 --data-loader-workers 4
+    ```
+
 -   To resume training from a checkpoint:
     ```bash
     python fullpipe.py --game connect_four --resume model_10_ConnectFour.pt
@@ -150,7 +165,7 @@ The training pipeline uses `config.json` for default settings with command-line 
 
 ### Configuration File (config.json)
 
-The `config.json` file contains game-specific configurations for ConnectFour and TicTacToe:
+The `config.json` file contains game-specific configurations (and can include Othello):
 
 ```json
 {
@@ -162,25 +177,43 @@ The `config.json` file contains game-specific configurations for ConnectFour and
         "lr": 0.0015,
         "weight_decay": 0.00025
       },
-      "args": {
-        "C": 2.5,
-        "num_searches": 256,
-        "num_iterations": 60,
-        "num_selfPlay_iterations": 4096,
-        "num_parallel_games": 24,
-        "num_epochs": 8,
-        "batch_size": 512,
-        "temperature": 0.95,
-        ...
+          "args": {
+            "C": 2.5,
+            "num_searches": 256,
+            "num_iterations": 60,
+            "num_selfPlay_iterations": 4096,
+            "num_parallel_games": 24,
+            "num_epochs": 8,
+            "batch_size": 512,
+            "temperature": 0.95,
+            "memory_size": 150000,
+            "data_loader_workers": 2,
+            "pin_memory": true,
+            "mcts_async": false,
+            "mcts_max_batch_size": 64,
+            "arena_games": 20,
+            "arena_interval": 1,
+            "arena_win_rate": 0.55,
+            ...
+          }
+        }
       }
-    }
-  }
 }
 ```
 
 ### Command-Line Arguments
 
-Override any configuration parameter via command line:
+Override any configuration parameter via command line. Key recent flags:
+
+- `--memory-size`: Replay buffer max length.
+- `--data-loader-workers`: DataLoader worker count.
+- `--pin-memory` / `--no-pin-memory`: Toggle pinned memory for DataLoader.
+- `--mcts-async` / `--no-mcts-async`: Async-ready batching for parallel MCTS.
+- `--mcts-max-batch-size`: Max leaves per NN batch during parallel MCTS.
+- `--arena-games`: Games per arena evaluation.
+- `--arena-interval`: Run arena every N iterations.
+- `--arena-win-rate`: Acceptance threshold for promoting a new model.
+- `--use-numba-othello` / `--no-numba-othello`: Toggle numba fast-path for Othello move gen.
 
 | Argument | Description | Example |
 |----------|-------------|---------|
@@ -193,9 +226,21 @@ Override any configuration parameter via command line:
 | `--learning-rate` | Optimizer learning rate | `--learning-rate 0.0015` |
 | `--num-res-blocks` | ResNet residual blocks | `--num-res-blocks 12` |
 | `--num-hidden` | ResNet hidden channels | `--num-hidden 192` |
+| `--memory-size` | Replay buffer size | `--memory-size 200000` |
+| `--data-loader-workers` | DataLoader workers | `--data-loader-workers 4` |
+| `--pin-memory/--no-pin-memory` | DataLoader pin_memory toggle | `--no-pin-memory` |
+| `--mcts-async/--no-mcts-async` | Async leaf batching in parallel MCTS | `--mcts-async` |
+| `--mcts-max-batch-size` | Max leaves per NN batch | `--mcts-max-batch-size 64` |
+| `--arena-games` | Arena games per evaluation | `--arena-games 20` |
+| `--arena-interval` | Arena every N iterations | `--arena-interval 2` |
+| `--arena-win-rate` | Acceptance threshold | `--arena-win-rate 0.55` |
+| `--use-numba-othello/--no-numba-othello` | Toggle numba fast-path | `--no-numba-othello` |
 | `--device` | Device (cuda/cpu/auto) | `--device cuda` |
 | `--resume` | Resume from checkpoint | `--resume model_5_ConnectFour.pt` |
 | `--log-level` | Logging level | `--log-level DEBUG` |
+| `--use-amp/--no-amp` | Automatic Mixed Precision | `--use-amp` |
+| `--use-compile/--no-compile` | torch.compile toggle | `--use-compile` |
+| `--cudnn-benchmark` | Enable cuDNN autotuning | `--cudnn-benchmark` |
 
 Run `python fullpipe.py --help` for a complete list of arguments.
 
