@@ -246,6 +246,12 @@ Override any configuration parameter via command line. Key recent flags:
 
 Run `python fullpipe.py --help` for a complete list of arguments.
 
+## Scenario Sweeps
+
+- Generate a CSV of scenarios: `python generate_scenarios.py` (produces `scenarios.csv`).
+- Run all scenarios (each in its own output directory): `python run_scenarios.py --csv scenarios.csv --limit 3`.
+  - Checkpoints/logs for each scenario are written under `outputs/<scenario_id>/`.
+
 ## Code Structure
 
 -   `fullpipe.py`: The core training pipeline, including game logic, MCTS, neural network, and the main learning loop.

@@ -1,0 +1,9 @@
+scenario_id,game,arch,num_iterations,num_selfplay_iterations,num_parallel_games,batch_size,num_searches,num_res_blocks,num_hidden_channels,num_transformer_layers,num_attention_heads,learning_rate,weight_decay,use_amp,use_compile,mcts_async,mcts_max_batch_size,arena_games,memory_size,data_loader_workers
+scenario_1,othello,conv,3,512,64,384,120,10,160,6,4,0.001,0.0002,True,False,False,64,0,200000,2
+scenario_2,othello,transformer,3,512,64,384,120,10,160,6,4,0.001,0.0002,True,False,False,64,0,200000,2
+scenario_3,othello,resnet,3,512,64,384,96,10,160,6,4,0.001,0.0002,True,False,False,64,0,200000,2
+scenario_4,othello,resnet,3,512,64,384,160,10,160,6,4,0.001,0.0002,True,False,False,64,0,200000,2
+scenario_5,othello,resnet,3,512,64,384,256,10,160,6,4,0.001,0.0002,True,False,False,64,0,200000,2
+scenario_6,othello,resnet,3,256,64,384,120,10,160,6,4,0.001,0.0002,True,False,False,64,0,200000,2
+scenario_7,othello,resnet,3,1024,64,384,120,10,160,6,4,0.001,0.0002,True,False,False,64,0,200000,2
+scenario_8,othello,resnet,3,512,96,384,120,10,160,6,4,0.001,0.0002,True,False,True,96,0,200000,2
