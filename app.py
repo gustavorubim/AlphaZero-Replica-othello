@@ -331,7 +331,12 @@ def api_player_move():
 
     winner = None
     if terminated:
-        winner = "human" if value == 1 else "draw"
+        if value == 1:
+            winner = "human"
+        elif value == -1:
+            winner = "agent"
+        else:
+            winner = "draw"
 
     return jsonify({
         "state": _serialize_state(session.state),
@@ -462,7 +467,12 @@ def _commit_agent_action(session: GameSession, action: int, action_probs: np.nda
 
     winner = None
     if terminated:
-        winner = "agent" if value == 1 else "draw"
+        if value == 1:
+            winner = "agent"
+        elif value == -1:
+            winner = "human"
+        else:
+            winner = "draw"
         session.current_player = 0
     else:
         session.current_player = session.game.get_opponent(session.current_player)
