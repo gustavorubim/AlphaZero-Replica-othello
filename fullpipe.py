@@ -462,6 +462,83 @@ class ResNet(nn.Module):
         policy = self.policyHead(x)
         value = self.valueHead(x)
         return policy, value
+
+
+class ConvNet(nn.Module):
+    """Simpler convolutional baseline."""
+    def __init__(self, game, num_hidden, device):
+        super().__init__()
+        self.device = device
+        self.features = nn.Sequential(
+            nn.Conv2d(3, num_hidden, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(num_hidden, num_hidden, kernel_size=3, padding=1),
+            nn.ReLU(),
+            nn.Conv2d(num_hidden, num_hidden, kernel_size=3, padding=1),
+            nn.ReLU(),
+        )
+        self.policyHead = nn.Sequential(
+            nn.Conv2d(num_hidden, 32, kernel_size=1),
+            nn.ReLU(),
+            nn.Flatten(),
+            nn.Linear(32 * game.row_count * game.column_count, game.action_size)
+        )
+        self.valueHead = nn.Sequential(
+            nn.AdaptiveAvgPool2d((1, 1)),
+            nn.Flatten(),
+            nn.Linear(num_hidden, num_hidden),
+            nn.ReLU(),
+            nn.Linear(num_hidden, 1),
+            nn.Tanh()
+        )
+        self.to(device)
+
+    def forward(self, x):
+        x = self.features(x)
+        policy = self.policyHead(x)
+        value = self.valueHead(x)
+        return policy, value
+
+
+class TransformerNet(nn.Module):
+    """Transformer encoder-based policy/value network."""
+    def __init__(self, game, d_model, num_layers, num_heads, device):
+        super().__init__()
+        self.device = device
+        self.game = game
+        self.token_count = game.row_count * game.column_count
+        self.d_model = d_model
+
+        self.token_embed = nn.Linear(3, d_model)
+        self.pos_embed = nn.Parameter(torch.zeros(1, self.token_count, d_model))
+        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=num_heads, dim_feedforward=d_model * 4, batch_first=True)
+        self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        self.norm = nn.LayerNorm(d_model)
+
+        self.policy_head = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(d_model * self.token_count, game.action_size)
+        )
+        self.value_head = nn.Sequential(
+            nn.Linear(d_model, d_model),
+            nn.ReLU(),
+            nn.Linear(d_model, 1),
+            nn.Tanh()
+        )
+        self.to(device)
+
+    def forward(self, x):
+        # x: (B, C, H, W)
+        b, c, h, w = x.shape
+        x = x.view(b, c, h * w).permute(0, 2, 1)  # (B, tokens, 3)
+        tokens = self.token_embed(x)  # (B, tokens, d_model)
+        tokens = tokens + self.pos_embed[:, :tokens.size(1), :]
+        out = self.encoder(tokens)
+        out = self.norm(out)
+        pooled = out.mean(dim=1)
+        policy = self.policy_head(out)
+        value = self.value_head(pooled)
+        return policy, value
         
         
 class ResBlock(nn.Module):
@@ -1177,6 +1254,9 @@ def _normalize_config_keys(config: Dict[str, Any]) -> Dict[str, Any]:
     config.setdefault('arena_games', 0)
     config.setdefault('arena_interval', 1)
     config.setdefault('arena_win_rate', 0.55)
+    config.setdefault('arch', 'resnet')
+    config.setdefault('num_transformer_layers', 4)
+    config.setdefault('num_attention_heads', 4)
     return config
 
 
@@ -1200,12 +1280,15 @@ def load_config(config_path: str = "config.json", game_name: str = "connect_four
 
         # Merge with global config
         result = {
-            'game_name': game_name,
-            'num_res_blocks': game_config['num_res_blocks'],
-            'num_hidden_channels': game_config['num_hidden_channels'],
-            'learning_rate': game_config['optimizer']['lr'],
-            'weight_decay': game_config['optimizer']['weight_decay'],
-        }
+        'game_name': game_name,
+        'arch': game_config.get('arch', 'resnet'),
+        'num_res_blocks': game_config['num_res_blocks'],
+        'num_hidden_channels': game_config['num_hidden_channels'],
+        'num_transformer_layers': game_config.get('num_transformer_layers', 4),
+        'num_attention_heads': game_config.get('num_attention_heads', 4),
+        'learning_rate': game_config['optimizer']['lr'],
+        'weight_decay': game_config['optimizer']['weight_decay'],
+    }
 
         # Add all args from game config
         result.update(game_config['args'])
@@ -1231,8 +1314,11 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
     if game_name == "tic_tac_toe":
         return {
             'game_name': 'tic_tac_toe',
+            'arch': 'resnet',
             'num_res_blocks': 6,
             'num_hidden_channels': 96,
+            'num_transformer_layers': 4,
+            'num_attention_heads': 4,
             'learning_rate': 0.001,
             'weight_decay': 0.0001,
             'C': 2.0,
@@ -1294,8 +1380,11 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
     else:  # connect_four
         return {
             'game_name': 'connect_four',
+            'arch': 'resnet',
             'num_res_blocks': 12,
             'num_hidden_channels': 192,
+            'num_transformer_layers': 6,
+            'num_attention_heads': 4,
             'learning_rate': 0.0015,
             'weight_decay': 0.00025,
             'C': 2.5,
@@ -1337,10 +1426,16 @@ def parse_args() -> argparse.Namespace:
                        help='Game to train on')
 
     # Model architecture
+    parser.add_argument('--arch', type=str, choices=['resnet', 'conv', 'transformer'],
+                       help='Model architecture to use')
     parser.add_argument('--num-res-blocks', type=int,
                        help='Number of residual blocks in ResNet')
     parser.add_argument('--num-hidden', type=int,
                        help='Number of hidden channels in ResNet')
+    parser.add_argument('--num-transformer-layers', type=int,
+                       help='Number of transformer encoder layers')
+    parser.add_argument('--num-attention-heads', type=int,
+                       help='Number of attention heads for transformer')
 
     # Optimizer
     parser.add_argument('--learning-rate', '--lr', type=float, dest='learning_rate',
@@ -1504,12 +1599,28 @@ def main():
             logger.info("  cudnn.benchmark: enabled")
 
     # Create model
-    model = ResNet(
-        game,
-        config['num_res_blocks'],
-        config['num_hidden_channels'],
-        device
-    )
+    arch = config.get('arch', 'resnet')
+    if arch == 'transformer':
+        model = TransformerNet(
+            game,
+            config['num_hidden_channels'],
+            config.get('num_transformer_layers', 4),
+            config.get('num_attention_heads', 4),
+            device
+        )
+    elif arch == 'conv':
+        model = ConvNet(
+            game,
+            config['num_hidden_channels'],
+            device
+        )
+    else:
+        model = ResNet(
+            game,
+            config['num_res_blocks'],
+            config['num_hidden_channels'],
+            device
+        )
     if config.get('use_compile', False):
         try:
             model = torch.compile(model)
@@ -1518,8 +1629,13 @@ def main():
             logger.warning(f"torch.compile failed, continuing without compile: {e}")
 
     param_count = count_parameters(model)
-    logger.info(f"Model: ResNet(res_blocks={config['num_res_blocks']}, "
-               f"hidden={config['num_hidden_channels']}) - {param_count/1e6:.1f}M parameters")
+    logger.info(f"Model: {arch} - params={param_count/1e6:.1f}M")
+    if arch == 'resnet':
+        logger.info(f"  ResNet: res_blocks={config['num_res_blocks']}, hidden={config['num_hidden_channels']}")
+    elif arch == 'transformer':
+        logger.info(f"  Transformer: layers={config.get('num_transformer_layers', 4)}, heads={config.get('num_attention_heads', 4)}, d_model={config['num_hidden_channels']}")
+    else:
+        logger.info(f"  ConvNet: hidden={config['num_hidden_channels']}")
 
     # Create optimizer
     optimizer = torch.optim.Adam(

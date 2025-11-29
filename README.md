@@ -214,6 +214,8 @@ Override any configuration parameter via command line. Key recent flags:
 - `--arena-interval`: Run arena every N iterations.
 - `--arena-win-rate`: Acceptance threshold for promoting a new model.
 - `--use-numba-othello` / `--no-numba-othello`: Toggle numba fast-path for Othello move gen.
+- `--arch`: Select model (`resnet`, `conv`, `transformer`).
+- `--num-transformer-layers`, `--num-attention-heads`: Transformer depth/heads when `--arch transformer`.
 
 | Argument | Description | Example |
 |----------|-------------|---------|
