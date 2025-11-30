@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple, Set
 
 import matplotlib.pyplot as plt
+import numpy as np
 
 try:
     from tensorboard.backend.event_processing import event_accumulator
@@ -151,6 +152,7 @@ def main():
     parser.add_argument("--outputs-dir", type=Path, default=Path("outputs"), help="Root outputs directory")
     parser.add_argument("--analysis-dir", type=Path, default=Path("analysis"), help="Where to save summaries/plots")
     parser.add_argument("--reward-tag", type=str, default="reward", help="Name of reward metric to highlight if present")
+    parser.add_argument("--tournament-dir", type=Path, default=Path("analysis/tournament"), help="Path to tournament outputs (for calibration/entropy plots)")
     args = parser.parse_args()
 
     if not TENSORBOARD_AVAILABLE:
@@ -190,6 +192,88 @@ def main():
     timeseries_dir = args.analysis_dir / "timeseries"
     for metric in all_tags:
         plot_timeseries(series_by_scenario, metric, timeseries_dir / f"{metric.replace('/', '_')}.png")
+
+    # Tournament extras (calibration, entropy-by-ply, Elo bar)
+    if args.tournament_dir.exists():
+        leaderboard_path = args.tournament_dir / "elo_leaderboard.csv"
+        game_results_path = args.tournament_dir / "game_results.csv"
+        entropy_path = args.tournament_dir / "entropy_by_ply.csv"
+
+        if leaderboard_path.exists():
+            with leaderboard_path.open("r") as f:
+                reader = list(csv.reader(f))
+            if len(reader) > 1:
+                labels = [r[0] for r in reader[1:]]
+                values = [float(r[1]) for r in reader[1:]]
+                plt.figure(figsize=(max(6, len(labels) * 0.5), 4))
+                plt.bar(labels, values)
+                plt.xticks(rotation=45, ha="right")
+                plt.ylabel("Elo")
+                plt.title("Tournament Elo")
+                plt.tight_layout()
+                plt.savefig(args.analysis_dir / "tournament_elo.png")
+                plt.close()
+
+        if game_results_path.exists():
+            preds = []
+            outcomes = []
+            with game_results_path.open("r", newline="") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    if row.get("pred_win_prob_starter") in ("", None):
+                        continue
+                    pred = float(row["pred_win_prob_starter"])
+                    outcome = float(row["outcome_for_a"])
+                    # If starter is b, flip sign to get outcome for starter
+                    outcome_for_starter = outcome if row["starter"] == row["a"] else -outcome
+                    # Map outcome {-1,0,1} to win probability (1,0.5,0)
+                    outcome_prob = 1.0 if outcome_for_starter > 0 else 0.5 if outcome_for_starter == 0 else 0.0
+                    preds.append(pred)
+                    outcomes.append(outcome_prob)
+            if preds:
+                preds = np.array(preds)
+                outcomes = np.array(outcomes)
+                bins = np.linspace(0, 1, 11)
+                digitized = np.digitize(preds, bins) - 1
+                bin_centers = (bins[:-1] + bins[1:]) / 2
+                empirical = []
+                centers = []
+                for b in range(len(bin_centers)):
+                    mask = digitized == b
+                    if mask.sum() == 0:
+                        continue
+                    centers.append(bin_centers[b])
+                    empirical.append(outcomes[mask].mean())
+                plt.figure(figsize=(5, 5))
+                plt.plot([0, 1], [0, 1], "k--", label="ideal")
+                plt.plot(centers, empirical, "o-", label="empirical")
+                plt.xlabel("Predicted win prob (starter)")
+                plt.ylabel("Empirical win rate")
+                plt.title("Calibration")
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(args.analysis_dir / "calibration.png")
+                plt.close()
+
+        if entropy_path.exists():
+            plies = []
+            ent = []
+            with entropy_path.open("r") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    if row.get("avg_entropy") == "":
+                        continue
+                    plies.append(int(row["ply"]))
+                    ent.append(float(row["avg_entropy"]))
+            if plies:
+                plt.figure(figsize=(7, 4))
+                plt.plot(plies, ent, "o-")
+                plt.xlabel("Ply")
+                plt.ylabel("Avg entropy")
+                plt.title("Policy entropy by ply (tournament)")
+                plt.tight_layout()
+                plt.savefig(args.analysis_dir / "entropy_by_ply.png")
+                plt.close()
 
 
 if __name__ == "__main__":

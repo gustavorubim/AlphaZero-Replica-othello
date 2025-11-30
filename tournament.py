@@ -1,20 +1,21 @@
 """
-Tournament runner: pits trained models against each other and computes Elo.
+Tournament runner: pits trained models and baselines against each other, computes Elo,
+and logs per-game stats for calibration and entropy analysis.
 
 Assumptions:
 - Scenarios are defined in scenarios.csv and checkpoints live under outputs/<scenario_id>/.
 - Uses the latest model_*.pt per scenario.
-- Evaluation uses a fixed MCTS budget, no Dirichlet noise, and low temperature for fairness.
+- Evaluation uses per-scenario eval settings (eval_num_searches/C/temperature) if present,
+  otherwise falls back to CLI defaults.
 """
 
 import argparse
 import csv
-import glob
 import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Optional
 
 import numpy as np
 import torch
@@ -40,6 +41,7 @@ class ModelEntry:
     eval_num_searches: int
     eval_temperature: float
     eval_c_puct: float
+    is_baseline: bool = False
 
 
 def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
@@ -53,10 +55,11 @@ def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
             if not ckpts:
                 print(f"[skip] No checkpoints for {scenario_id}")
                 continue
-            # Prefer highest iteration number if present
+
             def iter_num(p: Path):
                 m = re.search(r"model_(\d+)_", p.name)
                 return int(m.group(1)) if m else -1
+
             ckpts.sort(key=lambda p: (iter_num(p), p.stat().st_mtime), reverse=True)
             entries.append(
                 ModelEntry(
@@ -70,6 +73,7 @@ def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
                     eval_num_searches=int(row.get("eval_num_searches") or row.get("num_searches", 120)),
                     eval_temperature=float(row.get("eval_temperature") or 0.1),
                     eval_c_puct=float(row.get("eval_c_puct") or row.get("C") or 2.5),
+                    is_baseline=False,
                 )
             )
     return entries
@@ -94,21 +98,129 @@ def build_model(game, entry: ModelEntry, device: torch.device):
     return model
 
 
-def play_game(game, mcts_a: MCTS, mcts_b: MCTS) -> int:
+class Agent:
+    def select_action(self, state, player):
+        raise NotImplementedError
+
+
+class MCTSAgent(Agent):
+    def __init__(self, game, model_entry: ModelEntry, model, device):
+        eval_args = {
+            "C": model_entry.eval_c_puct,
+            "num_searches": model_entry.eval_num_searches,
+            "dirichlet_epsilon": 0.0,
+            "dirichlet_alpha": 0.3,
+            "temperature": model_entry.eval_temperature,
+            "use_amp": False,
+        }
+        self.mcts = MCTS(game, eval_args, model)
+        self.game = game
+        self.device = device
+        self.model = model
+
+    def select_action(self, state, player):
+        neutral_state = self.game.change_perspective(state, player)
+        action_probs = self.mcts.search(neutral_state)
+        entropy = -np.sum(action_probs * np.log(action_probs + 1e-12))
+        action = int(np.argmax(action_probs))
+        return action, action_probs, entropy
+
+
+class RandomAgent(Agent):
+    def __init__(self, game):
+        self.game = game
+
+    def select_action(self, state, player):
+        valid = self.game.get_valid_moves(state)
+        probs = valid.astype(np.float64)
+        probs /= probs.sum()
+        action = int(np.random.choice(len(valid), p=probs))
+        entropy = -np.sum(probs * np.log(probs + 1e-12))
+        return action, probs, entropy
+
+
+class GreedyMobilityAgent(Agent):
+    """Pick the move that maximizes next-player mobility (num valid moves)."""
+
+    def __init__(self, game):
+        self.game = game
+
+    def select_action(self, state, player):
+        valid = self.game.get_valid_moves(state)
+        actions = np.nonzero(valid)[0]
+        if len(actions) == 0:
+            return self.game.pass_action if hasattr(self.game, "pass_action") else 0, valid, 0.0
+        best = actions[0]
+        best_score = -1
+        for a in actions:
+            next_state = self.game.get_next_state(state.copy(), a, player)
+            next_state = self.game.change_perspective(next_state, self.game.get_opponent(player))
+            score = np.sum(self.game.get_valid_moves(next_state))
+            if score > best_score:
+                best_score = score
+                best = a
+        probs = np.zeros_like(valid, dtype=np.float64)
+        probs[best] = 1.0
+        return best, probs, 0.0
+
+
+def make_baseline_entries() -> List[ModelEntry]:
+    dummy_ckpt = Path("baseline")
+    baselines = [
+        ("baseline_random", "baseline_random"),
+        ("baseline_greedy", "baseline_greedy"),
+    ]
+    entries: List[ModelEntry] = []
+    for sid, arch in baselines:
+        entries.append(
+            ModelEntry(
+                scenario_id=sid,
+                arch=arch,
+                num_res_blocks=0,
+                num_hidden_channels=0,
+                num_transformer_layers=0,
+                num_attention_heads=0,
+                checkpoint=dummy_ckpt,
+                eval_num_searches=0,
+                eval_temperature=0.0,
+                eval_c_puct=0.0,
+                is_baseline=True,
+            )
+        )
+    return entries
+
+
+def play_game(game, agent_a: Agent, agent_b: Agent, model_a=None) -> Tuple[int, List[float], Optional[float]]:
     """
-    Plays one game. Returns 1 if A wins, -1 if B wins, 0 if draw.
+    Plays one game. Returns (outcome, entropies_per_ply, predicted_win_prob)
+    outcome: 1 if A wins, -1 if B wins, 0 if draw
+    predicted_win_prob: model A's predicted win prob from initial state (if model_a provided)
     """
     state = game.get_initial_state()
     player = 1
+    entropies: List[float] = []
+    pred_win_prob = None
+    if model_a is not None:
+        with torch.no_grad():
+            encoded = torch.tensor(game.get_encoded_state(state), dtype=torch.float32, device=model_a.device).unsqueeze(0)
+            _, value = model_a(encoded)
+            pred_win_prob = float((value.item() + 1) / 2)
     while True:
-        neutral_state = game.change_perspective(state, player)
-        action_probs = mcts_a.search(neutral_state) if player == 1 else mcts_b.search(neutral_state)
-        action = int(np.argmax(action_probs))
-        state = game.get_next_state(state, action, player)
+        if player == 1:
+            action, probs, entropy = agent_a.select_action(state, player)
+        else:
+            action, probs, entropy = agent_b.select_action(state, player)
+        entropies.append(float(entropy))
+        state = self_game_next_state(game, state, action, player)
         value, is_terminal = game.get_value_and_terminated(state, action, player)
         if is_terminal:
-            return 1 if value > 0 else (-1 if value < 0 else 0)
+            return (1 if value > 0 else (-1 if value < 0 else 0)), entropies, pred_win_prob
         player = game.get_opponent(player)
+
+
+def self_game_next_state(game, state, action, player):
+    """Helper to keep get_next_state logic in one place."""
+    return game.get_next_state(state, action, player)
 
 
 def update_elo(elo_a: float, elo_b: float, result: float, k: float = 32.0) -> Tuple[float, float]:
@@ -120,40 +232,44 @@ def update_elo(elo_a: float, elo_b: float, result: float, k: float = 32.0) -> Tu
     return new_a, new_b
 
 
-def run_tournament(entries: List[ModelEntry], args) -> Tuple[List[Dict[str, str]], Dict[str, float]]:
+def run_tournament(entries: List[ModelEntry], args) -> Tuple[List[Dict[str, str]], Dict[str, float], List[Dict[str, float]], Dict[int, Dict[str, float]]]:
     device = torch.device("cuda" if torch.cuda.is_available() and args.device == "auto" else args.device)
     game = Othello()
 
-    models = {e.scenario_id: build_model(game, e, device) for e in entries}
-    mcts_wrappers = {}
+    models = {e.scenario_id: build_model(game, e, device) for e in entries if not e.is_baseline}
+    agents: Dict[str, Agent] = {}
     for e in entries:
-        eval_args = {
-            "C": e.eval_c_puct if e.eval_c_puct is not None else args.c_puct,
-            "num_searches": e.eval_num_searches if e.eval_num_searches is not None else args.num_searches,
-            "dirichlet_epsilon": 0.0,
-            "dirichlet_alpha": 0.3,
-            "temperature": e.eval_temperature if e.eval_temperature is not None else args.temperature,
-            "use_amp": False,
-        }
-        mcts_wrappers[e.scenario_id] = MCTS(game, eval_args, models[e.scenario_id])
+        if e.is_baseline:
+            if e.arch == "baseline_random":
+                agents[e.scenario_id] = RandomAgent(game)
+            elif e.arch == "baseline_greedy":
+                agents[e.scenario_id] = GreedyMobilityAgent(game)
+        else:
+            agents[e.scenario_id] = MCTSAgent(game, e, models[e.scenario_id], device)
 
     elo: Dict[str, float] = {e.scenario_id: args.elo_start for e in entries}
     results: List[Dict[str, str]] = []
+    game_rows: List[Dict[str, float]] = []
+    entropy_agg: Dict[int, Dict[str, float]] = {}  # ply -> {'sum': , 'count': }
 
     for i in range(len(entries)):
         for j in range(i + 1, len(entries)):
             a_id = entries[i].scenario_id
             b_id = entries[j].scenario_id
-            a_mcts = mcts_wrappers[a_id]
-            b_mcts = mcts_wrappers[b_id]
+            agent_a = agents[a_id]
+            agent_b = agents[b_id]
+            model_a = models.get(a_id)
+            model_b = models.get(b_id)
 
             a_wins = b_wins = draws = 0
             for g in range(args.games_per_pair):
-                # Alternate starting player
                 if g % 2 == 0:
-                    outcome = play_game(game, a_mcts, b_mcts)
+                    outcome, entropies, pred_wp = play_game(game, agent_a, agent_b, model_a)
+                    starter = a_id
                 else:
-                    outcome = -play_game(game, b_mcts, a_mcts)
+                    o, entropies, pred_wp = play_game(game, agent_b, agent_a, model_b)
+                    outcome = -o
+                    starter = b_id
 
                 if outcome > 0:
                     a_wins += 1
@@ -162,9 +278,24 @@ def run_tournament(entries: List[ModelEntry], args) -> Tuple[List[Dict[str, str]
                 else:
                     draws += 1
 
-                # Elo update per game
                 result = 1.0 if outcome > 0 else 0.5 if outcome == 0 else 0.0
                 elo[a_id], elo[b_id] = update_elo(elo[a_id], elo[b_id], result, k=args.elo_k)
+
+                game_rows.append(
+                    {
+                        "a": a_id,
+                        "b": b_id,
+                        "starter": starter,
+                        "outcome_for_a": outcome,
+                        "pred_win_prob_starter": pred_wp if pred_wp is not None else "",
+                        "moves": len(entropies),
+                    }
+                )
+
+                for idx, ent in enumerate(entropies):
+                    agg = entropy_agg.setdefault(idx, {"sum": 0.0, "count": 0})
+                    agg["sum"] += ent
+                    agg["count"] += 1
 
             results.append(
                 {
@@ -178,10 +309,10 @@ def run_tournament(entries: List[ModelEntry], args) -> Tuple[List[Dict[str, str]
             )
             print(f"{a_id} vs {b_id}: {a_wins}-{b_wins}-{draws} | Elo: {elo[a_id]:.1f} / {elo[b_id]:.1f}")
 
-    return results, elo
+    return results, elo, game_rows, entropy_agg
 
 
-def save_results(results: List[Dict[str, str]], elo: Dict[str, float], out_dir: Path):
+def save_results(results: List[Dict[str, str]], elo: Dict[str, float], game_rows: List[Dict[str, float]], entropy_agg: Dict[int, Dict[str, float]], out_dir: Path):
     out_dir.mkdir(parents=True, exist_ok=True)
     with (out_dir / "tournament_results.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["a", "b", "a_wins", "b_wins", "draws", "games"])
@@ -193,6 +324,19 @@ def save_results(results: List[Dict[str, str]], elo: Dict[str, float], out_dir: 
         for sid, score in sorted(elo.items(), key=lambda kv: kv[1], reverse=True):
             writer.writerow([sid, f"{score:.1f}"])
     print(f"Saved results to {out_dir}")
+
+    with (out_dir / "game_results.csv").open("w", newline="") as f:
+        fieldnames = ["a", "b", "starter", "outcome_for_a", "pred_win_prob_starter", "moves"]
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(game_rows)
+
+    with (out_dir / "entropy_by_ply.csv").open("w", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["ply", "avg_entropy", "count"])
+        for ply, agg in sorted(entropy_agg.items()):
+            avg = agg["sum"] / agg["count"] if agg["count"] > 0 else ""
+            writer.writerow([ply, avg, agg["count"]])
 
 
 def parse_args():
@@ -207,17 +351,43 @@ def parse_args():
     parser.add_argument("--elo-start", type=float, default=1000.0, help="Initial Elo for all models")
     parser.add_argument("--elo-k", type=float, default=32.0, help="Elo K-factor")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="Device for eval")
+    parser.add_argument("--include-baselines", action="store_true", help="Include built-in baseline agents")
+    parser.add_argument("--search-presets", type=str, help="Comma-separated eval_num_searches presets to clone scenarios")
     return parser.parse_args()
 
 
 def main():
     args = parse_args()
     entries = load_scenarios(args.csv, args.outputs_dir)
+    if args.include_baselines:
+        entries.extend(make_baseline_entries())
+    if args.search_presets:
+        presets = [int(x) for x in args.search_presets.split(",") if x.strip()]
+        cloned: List[ModelEntry] = []
+        for e in entries:
+            if e.is_baseline:
+                continue
+            for p in presets:
+                clone = ModelEntry(
+                    scenario_id=f"{e.scenario_id}_s{p}",
+                    arch=e.arch,
+                    num_res_blocks=e.num_res_blocks,
+                    num_hidden_channels=e.num_hidden_channels,
+                    num_transformer_layers=e.num_transformer_layers,
+                    num_attention_heads=e.num_attention_heads,
+                    checkpoint=e.checkpoint,
+                    eval_num_searches=p,
+                    eval_temperature=e.eval_temperature,
+                    eval_c_puct=e.eval_c_puct,
+                    is_baseline=False,
+                )
+                cloned.append(clone)
+        entries.extend(cloned)
     if len(entries) < 2:
         print("Need at least two checkpoints to run a tournament.")
         return
-    results, elo = run_tournament(entries, args)
-    save_results(results, elo, args.results_dir)
+    results, elo, game_rows, entropy_agg = run_tournament(entries, args)
+    save_results(results, elo, game_rows, entropy_agg, args.results_dir)
 
 
 if __name__ == "__main__":
