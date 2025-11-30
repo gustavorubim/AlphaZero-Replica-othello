@@ -4,13 +4,14 @@ Aggregate and compare scenario results.
 Reads TensorBoard event logs from outputs/<scenario_id>/logs and produces:
 - summary.csv with the latest scalar values per metric
 - comparison plots (PNG) for key metrics
+- time series plots for all scalar tags found
 """
 
 import argparse
 import csv
 import sys
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Tuple, Set
 
 import matplotlib.pyplot as plt
 
@@ -21,76 +22,78 @@ except ImportError:
     TENSORBOARD_AVAILABLE = False
 
 
-METRICS = [
-    "train/loss_total",
-    "train/loss_policy",
-    "train/loss_value",
-    "selfplay/win_rate",
-    "selfplay/draw_rate",
-    "selfplay/loss_rate",
-    "selfplay/games_per_sec",
-    "selfplay/avg_game_length",
-    "system/iteration_time_sec",
-    "system/training_time_sec",
-]
-
-
-def load_scalars(log_dir: Path) -> Dict[str, float]:
-    """Load the latest scalar values from a TensorBoard log directory."""
-    if not TENSORBOARD_AVAILABLE:
-        return {}
+def load_event_accumulator(log_dir: Path):
     event_files = list(log_dir.glob("**/events.*"))
     if not event_files:
-        return {}
-    # Pick the latest event file
+        return None
     event_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
     ea = event_accumulator.EventAccumulator(str(event_files[0]), size_guidance={"scalars": 0})
     ea.Reload()
+    return ea
+
+
+def discover_tags(outputs_dir: Path) -> Set[str]:
+    tags: Set[str] = set()
+    for scenario_dir in sorted(outputs_dir.glob("scenario_*")):
+        log_dir = scenario_dir / "logs"
+        ea = load_event_accumulator(log_dir)
+        if ea is None:
+            continue
+        tags.update(ea.Tags().get("scalars", []))
+    return tags
+
+
+def load_scalars(log_dir: Path, tags: List[str]) -> Dict[str, float]:
+    """Load the latest scalar values from a TensorBoard log directory."""
+    if not TENSORBOARD_AVAILABLE:
+        return {}
+    ea = load_event_accumulator(log_dir)
+    if ea is None:
+        return {}
     values = {}
-    for tag in METRICS:
-        if tag in ea.Tags().get("scalars", []):
+    available = set(ea.Tags().get("scalars", []))
+    for tag in tags:
+        if tag in available:
             scalars = ea.Scalars(tag)
             if scalars:
                 values[tag] = scalars[-1].value
     return values
 
 
-def load_series(log_dir: Path) -> Dict[str, List[Tuple[int, float]]]:
-    """Load full scalar series (step, value) for selected metrics."""
+def load_series(log_dir: Path, tags: List[str]) -> Dict[str, List[Tuple[int, float]]]:
+    """Load full scalar series (step, value) for provided metrics."""
     series: Dict[str, List[Tuple[int, float]]] = {}
     if not TENSORBOARD_AVAILABLE:
         return series
-    event_files = list(log_dir.glob("**/events.*"))
-    if not event_files:
+    ea = load_event_accumulator(log_dir)
+    if ea is None:
         return series
-    event_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    ea = event_accumulator.EventAccumulator(str(event_files[0]), size_guidance={"scalars": 0})
-    ea.Reload()
-    for tag in METRICS:
-        if tag in ea.Tags().get("scalars", []):
+    available = set(ea.Tags().get("scalars", []))
+    for tag in tags:
+        if tag in available:
             scalars = ea.Scalars(tag)
             if scalars:
                 series[tag] = [(s.step, s.value) for s in scalars]
     return series
 
 
-def collect_results(outputs_dir: Path) -> List[Dict[str, str]]:
+def collect_results(outputs_dir: Path, tags: List[str]) -> List[Dict[str, str]]:
     rows: List[Dict[str, str]] = []
     for scenario_dir in sorted(outputs_dir.glob("scenario_*")):
         log_dir = scenario_dir / "logs"
-        metrics = load_scalars(log_dir)
+        metrics = load_scalars(log_dir, tags)
         row: Dict[str, str] = {"scenario_id": scenario_dir.name}
-        for m in METRICS:
+        for m in tags:
             row[m] = metrics.get(m, "")
         rows.append(row)
     return rows
 
 
-def write_summary(rows: List[Dict[str, str]], out_csv: Path):
+def write_summary(rows: List[Dict[str, str]], tags: List[str], out_csv: Path):
     if not rows:
         print("No scenarios found; summary not written.")
         return
-    fieldnames = ["scenario_id"] + METRICS
+    fieldnames = ["scenario_id"] + tags
     with out_csv.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -99,7 +102,7 @@ def write_summary(rows: List[Dict[str, str]], out_csv: Path):
 
 
 def plot_metric(rows: List[Dict[str, str]], metric: str, out_path: Path):
-    filtered = [(r["scenario_id"], r.get(metric)) for r in rows if r.get(metric) != ""]
+    filtered = [(r["scenario_id"], r.get(metric)) for r in rows if r.get(metric) not in ("", None)]
     if not filtered:
         print(f"No data for {metric}, skipping plot.")
         return
@@ -147,30 +150,45 @@ def main():
     parser = argparse.ArgumentParser(description="Analyze scenario results from TensorBoard logs.")
     parser.add_argument("--outputs-dir", type=Path, default=Path("outputs"), help="Root outputs directory")
     parser.add_argument("--analysis-dir", type=Path, default=Path("analysis"), help="Where to save summaries/plots")
+    parser.add_argument("--reward-tag", type=str, default="reward", help="Name of reward metric to highlight if present")
     args = parser.parse_args()
 
     if not TENSORBOARD_AVAILABLE:
         print("tensorboard is not installed; install with `pip install tensorboard` to enable analysis.", file=sys.stderr)
         sys.exit(1)
 
-    rows = collect_results(args.outputs_dir)
+    all_tags = sorted(discover_tags(args.outputs_dir))
+    if not all_tags:
+        print("No TensorBoard logs found; nothing to analyze.")
+        return
+
+    rows = collect_results(args.outputs_dir, all_tags)
     args.analysis_dir.mkdir(parents=True, exist_ok=True)
 
     summary_csv = args.analysis_dir / "summary.csv"
-    write_summary(rows, summary_csv)
+    write_summary(rows, all_tags, summary_csv)
 
-    # Plot a few key metrics
-    for metric in ["train/loss_total", "selfplay/win_rate", "selfplay/games_per_sec"]:
-        plot_metric(rows, metric, args.analysis_dir / f"{metric.replace('/', '_')}.png")
+    # Highlighted metrics (only plot if present)
+    highlight_metrics = [
+        "train/loss_total",
+        "selfplay/win_rate",
+        "selfplay/games_per_sec",
+    ]
+    if args.reward_tag in all_tags:
+        highlight_metrics.append(args.reward_tag)
 
-    # Time series plots
+    for metric in highlight_metrics:
+        if metric in all_tags:
+            plot_metric(rows, metric, args.analysis_dir / f"{metric.replace('/', '_')}.png")
+
+    # Time series plots for all tags
     series_by_scenario: Dict[str, Dict[str, List[Tuple[int, float]]]] = {}
     for scenario_dir in sorted(args.outputs_dir.glob("scenario_*")):
         log_dir = scenario_dir / "logs"
-        series_by_scenario[scenario_dir.name] = load_series(log_dir)
+        series_by_scenario[scenario_dir.name] = load_series(log_dir, all_tags)
 
     timeseries_dir = args.analysis_dir / "timeseries"
-    for metric in ["train/loss_total", "train/loss_policy", "train/loss_value", "selfplay/win_rate"]:
+    for metric in all_tags:
         plot_timeseries(series_by_scenario, metric, timeseries_dir / f"{metric.replace('/', '_')}.png")
 
 
