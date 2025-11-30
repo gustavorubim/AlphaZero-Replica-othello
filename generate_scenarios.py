@@ -1,60 +1,16 @@
 """
-Utility script to generate a CSV of training scenarios.
+Utility script to generate a CSV of training/eval scenarios.
 
-Each row corresponds to a set of CLI arguments for fullpipe.py.
-Customize the candidate lists below to widen or narrow the sweep.
+Goal: cover a range of network sizes (ResNet and Transformer) and MCTS search budgets
+to study the trade-off between model capacity, search, and training budget.
 """
 
 import csv
-from itertools import product
 from pathlib import Path
 
 
 def main():
     output_path = Path("scenarios.csv")
-
-    # Baseline: conservative, medium-size config (Othello)
-    baseline = {
-        "game": "othello",
-        "arch": "resnet",
-        "num_iterations": 3,
-        "num_selfplay_iterations": 512,
-        "num_parallel_games": 64,
-        "batch_size": 384,
-        "num_searches": 120,
-        "num_res_blocks": 10,
-        "num_hidden_channels": 160,
-        "num_transformer_layers": 6,
-        "num_attention_heads": 4,
-        "learning_rate": 0.001,
-        "weight_decay": 0.0002,
-        "use_amp": True,
-        "use_compile": False,
-        "mcts_async": False,
-        "mcts_max_batch_size": 64,
-        "arena_games": 0,
-        "memory_size": 200000,
-        "data_loader_workers": 2,
-    }
-
-    # Targeted variations: architecture, search budget, and self-play volume
-    variations = [
-        # Architecture ablations (same budget)
-        {"arch": "conv"},
-        {"arch": "transformer", "num_transformer_layers": 6, "num_attention_heads": 4},
-
-        # Search budget sweeps
-        {"num_searches": 96},
-        {"num_searches": 160},
-        {"num_searches": 256},
-
-        # Self-play volume
-        {"num_selfplay_iterations": 256},
-        {"num_selfplay_iterations": 1024},
-
-        # Async MCTS toggle
-        {"mcts_async": True, "num_parallel_games": 96, "mcts_max_batch_size": 96},
-    ]
 
     fieldnames = [
         "scenario_id",
@@ -78,25 +34,99 @@ def main():
         "arena_games",
         "memory_size",
         "data_loader_workers",
+        "eval_num_searches",
+        "eval_temperature",
+        "eval_c_puct",
     ]
 
+    base = {
+        "game": "othello",
+        "num_iterations": 3,
+        "num_selfplay_iterations": 512,
+        "num_parallel_games": 64,
+        "learning_rate": 0.001,
+        "weight_decay": 0.0002,
+        "use_amp": True,
+        "use_compile": False,
+        "mcts_async": False,
+        "arena_games": 0,
+        "memory_size": 200000,
+        "data_loader_workers": 2,
+        "eval_temperature": 0.1,
+        "eval_c_puct": 2.5,
+    }
+
+    arch_configs = [
+        # ResNets
+        {"name": "res_small", "arch": "resnet", "num_res_blocks": 6, "num_hidden_channels": 96, "batch_size": 512},
+        {"name": "res_medium", "arch": "resnet", "num_res_blocks": 10, "num_hidden_channels": 160, "batch_size": 384},
+        {"name": "res_large", "arch": "resnet", "num_res_blocks": 12, "num_hidden_channels": 192, "batch_size": 320},
+        # Transformers
+        {"name": "tr_small", "arch": "transformer", "num_transformer_layers": 4, "num_attention_heads": 4, "num_hidden_channels": 128, "batch_size": 512},
+        {"name": "tr_medium", "arch": "transformer", "num_transformer_layers": 6, "num_attention_heads": 4, "num_hidden_channels": 192, "batch_size": 384},
+        {"name": "tr_large", "arch": "transformer", "num_transformer_layers": 8, "num_attention_heads": 4, "num_hidden_channels": 224, "batch_size": 320},
+    ]
+
+    # Core search budgets to sweep (small, medium, high)
+    search_budgets = [16, 64, 256]
+
     rows = []
-    scenario_idx = 0
-    for delta in variations:
-        scenario_idx += 1
-        cfg = baseline.copy()
-        cfg.update(delta)
-        cfg["scenario_id"] = f"scenario_{scenario_idx}"
-        # Default mcts_max_batch_size if provided in delta
-        if "mcts_max_batch_size" not in cfg:
-            cfg["mcts_max_batch_size"] = cfg.get("num_parallel_games", baseline["num_parallel_games"])
-        rows.append(cfg)
+    # Primary sweep: arch x search
+    for arch_cfg in arch_configs:
+        for s_budget in search_budgets:
+            cfg = base.copy()
+            cfg.update(arch_cfg)
+            cfg["num_searches"] = s_budget
+            cfg["eval_num_searches"] = s_budget
+            cfg["mcts_max_batch_size"] = cfg.get("num_parallel_games", base["num_parallel_games"])
+            cfg["scenario_id"] = f"{arch_cfg['name']}_s{s_budget}"
+            cfg.setdefault("num_res_blocks", 0)
+            cfg.setdefault("num_hidden_channels", 0)
+            cfg.setdefault("num_transformer_layers", 0)
+            cfg.setdefault("num_attention_heads", 0)
+            cfg.pop("name", None)
+            rows.append(cfg)
+
+    # Async variant: medium ResNet, medium search, higher parallel
+    async_cfg = base.copy()
+    async_cfg.update({
+        "arch": "resnet",
+        "num_res_blocks": 10,
+        "num_hidden_channels": 160,
+        "batch_size": 384,
+        "num_searches": 128,
+        "eval_num_searches": 128,
+        "num_parallel_games": 96,
+        "mcts_async": True,
+        "mcts_max_batch_size": 96,
+        "scenario_id": "res_medium_async_s128",
+    })
+    rows.append(async_cfg)
+
+    # Longer training variant: medium Transformer with more iterations/self-play
+    long_cfg = base.copy()
+    long_cfg.update({
+        "arch": "transformer",
+        "num_transformer_layers": 6,
+        "num_attention_heads": 4,
+        "num_hidden_channels": 192,
+        "batch_size": 384,
+        "num_res_blocks": 0,
+        "num_searches": 120,
+        "eval_num_searches": 120,
+        "num_iterations": 5,
+        "num_selfplay_iterations": 768,
+        "scenario_id": "tr_medium_longtrain_s120",
+        "mcts_max_batch_size": base["num_parallel_games"],
+    })
+    rows.append(long_cfg)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
-        writer.writerows(rows)
+        for row in rows:
+            writer.writerow(row)
 
     print(f"Wrote {len(rows)} scenarios to {output_path}")
 
