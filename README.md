@@ -251,6 +251,8 @@ Run `python fullpipe.py --help` for a complete list of arguments.
 - Generate a CSV of scenarios: `python generate_scenarios.py` (produces `scenarios.csv`).
 - Run all scenarios (each in its own output directory): `python run_scenarios.py --csv scenarios.csv --limit 3`.
   - Checkpoints/logs for each scenario are written under `outputs/<scenario_id>/`.
+- Analyze results and plots (bar + time series from TensorBoard): `python analyze_scenarios.py --outputs-dir outputs --analysis-dir analysis`.
+- Run an inter-model tournament with Elo ratings: `python tournament.py --csv scenarios.csv --outputs-dir outputs --results-dir analysis/tournament --games-per-pair 4 --num-searches 120`.
 
 ## Code Structure
 
