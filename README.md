@@ -253,6 +253,7 @@ Run `python fullpipe.py --help` for a complete list of arguments.
   - Checkpoints/logs for each scenario are written under `outputs/<scenario_id>/`.
 - Analyze results and plots (bar + time series from TensorBoard): `python analyze_scenarios.py --outputs-dir outputs --analysis-dir analysis`.
 - Run an inter-model tournament with Elo ratings: `python tournament.py --csv scenarios.csv --outputs-dir outputs --results-dir analysis/tournament --games-per-pair 4 --num-searches 120`.
+  - You can give per-scenario eval search budgets/C/temperature via columns `eval_num_searches`, `eval_c_puct`, `eval_temperature` in `scenarios.csv` (falls back to CLI defaults).
 
 ## Code Structure
 

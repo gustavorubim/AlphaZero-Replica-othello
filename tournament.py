@@ -37,6 +37,9 @@ class ModelEntry:
     num_transformer_layers: int
     num_attention_heads: int
     checkpoint: Path
+    eval_num_searches: int
+    eval_temperature: float
+    eval_c_puct: float
 
 
 def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
@@ -64,6 +67,9 @@ def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
                     num_transformer_layers=int(row.get("num_transformer_layers", 6)),
                     num_attention_heads=int(row.get("num_attention_heads", 4)),
                     checkpoint=ckpts[0],
+                    eval_num_searches=int(row.get("eval_num_searches") or row.get("num_searches", 120)),
+                    eval_temperature=float(row.get("eval_temperature") or 0.1),
+                    eval_c_puct=float(row.get("eval_c_puct") or row.get("C") or 2.5),
                 )
             )
     return entries
@@ -118,18 +124,18 @@ def run_tournament(entries: List[ModelEntry], args) -> Tuple[List[Dict[str, str]
     device = torch.device("cuda" if torch.cuda.is_available() and args.device == "auto" else args.device)
     game = Othello()
 
-    # Shared eval args
-    eval_args = {
-        "C": args.c_puct,
-        "num_searches": args.num_searches,
-        "dirichlet_epsilon": 0.0,
-        "dirichlet_alpha": 0.3,
-        "temperature": args.temperature,
-        "use_amp": False,
-    }
-
     models = {e.scenario_id: build_model(game, e, device) for e in entries}
-    mcts_wrappers = {sid: MCTS(game, eval_args, model) for sid, model in models.items()}
+    mcts_wrappers = {}
+    for e in entries:
+        eval_args = {
+            "C": e.eval_c_puct if e.eval_c_puct is not None else args.c_puct,
+            "num_searches": e.eval_num_searches if e.eval_num_searches is not None else args.num_searches,
+            "dirichlet_epsilon": 0.0,
+            "dirichlet_alpha": 0.3,
+            "temperature": e.eval_temperature if e.eval_temperature is not None else args.temperature,
+            "use_amp": False,
+        }
+        mcts_wrappers[e.scenario_id] = MCTS(game, eval_args, models[e.scenario_id])
 
     elo: Dict[str, float] = {e.scenario_id: args.elo_start for e in entries}
     results: List[Dict[str, str]] = []
