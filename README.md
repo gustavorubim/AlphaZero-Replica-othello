@@ -256,6 +256,8 @@ Run `python fullpipe.py --help` for a complete list of arguments.
   - Per-scenario eval settings via `eval_num_searches`, `eval_c_puct`, `eval_temperature` in `scenarios.csv` (fallback to CLI).
   - Add baselines with `--include-baselines`; sweep eval budgets with `--search-presets 4,16,64`.
   - Tournament writes Elo, per-game results (for calibration), and entropy-by-ply; `analyze_scenarios.py` will plot calibration and entropy if tournament outputs exist.
+- Run a repeated single-elimination bracket (randomized seeding, repeated trials): `python t_2.py --csv scenarios.csv --outputs-dir outputs --results-dir analysis/tournament_elim --games-per-pair 2 --trials 10`.
+  - Champions and match-win counts are written under `analysis/tournament_elim/` and plotted by `analyze_scenarios.py` when `--elim-dir` points there.
 
 ## Code Structure
 

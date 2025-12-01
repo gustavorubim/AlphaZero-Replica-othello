@@ -49,6 +49,22 @@ def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
     with csv_path.open("r", newline="") as f:
         reader = csv.DictReader(f)
         for row in reader:
+            def _to_int(val, default):
+                if val in (None, ""):
+                    return default
+                try:
+                    return int(val)
+                except ValueError:
+                    return default
+
+            def _to_float(val, default):
+                if val in (None, ""):
+                    return default
+                try:
+                    return float(val)
+                except ValueError:
+                    return default
+
             scenario_id = row["scenario_id"]
             scenario_dir = outputs_root / scenario_id
             ckpts = sorted(scenario_dir.glob("model_*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -65,14 +81,14 @@ def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
                 ModelEntry(
                     scenario_id=scenario_id,
                     arch=row.get("arch", "resnet"),
-                    num_res_blocks=int(row.get("num_res_blocks", 10)),
-                    num_hidden_channels=int(row.get("num_hidden_channels", 160)),
-                    num_transformer_layers=int(row.get("num_transformer_layers", 6)),
-                    num_attention_heads=int(row.get("num_attention_heads", 4)),
+                    num_res_blocks=_to_int(row.get("num_res_blocks"), 10),
+                    num_hidden_channels=_to_int(row.get("num_hidden_channels"), 160),
+                    num_transformer_layers=_to_int(row.get("num_transformer_layers"), 6),
+                    num_attention_heads=_to_int(row.get("num_attention_heads"), 4),
                     checkpoint=ckpts[0],
-                    eval_num_searches=int(row.get("eval_num_searches") or row.get("num_searches", 120)),
-                    eval_temperature=float(row.get("eval_temperature") or 0.1),
-                    eval_c_puct=float(row.get("eval_c_puct") or row.get("C") or 2.5),
+                    eval_num_searches=_to_int(row.get("eval_num_searches") or row.get("num_searches"), 120),
+                    eval_temperature=_to_float(row.get("eval_temperature"), 0.1),
+                    eval_c_puct=_to_float(row.get("eval_c_puct") or row.get("C"), 2.5),
                     is_baseline=False,
                 )
             )
@@ -80,20 +96,71 @@ def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
 
 
 def build_model(game, entry: ModelEntry, device: torch.device):
-    if entry.arch == "transformer":
-        model = TransformerNet(
-            game,
-            entry.num_hidden_channels,
-            entry.num_transformer_layers,
-            entry.num_attention_heads,
-            device,
-        )
-    elif entry.arch == "conv":
-        model = ConvNet(game, entry.num_hidden_channels, device)
-    else:
-        model = ResNet(game, entry.num_res_blocks, entry.num_hidden_channels, device)
     state_dict = torch.load(entry.checkpoint, map_location=device)
-    model.load_state_dict(state_dict)
+
+    def infer_resnet_params(sd):
+        hidden = sd.get("startBlock.0.weight", None)
+        hidden_channels = hidden.shape[0] if hidden is not None else entry.num_hidden_channels
+        res_block_indices = set()
+        for k in sd.keys():
+            if k.startswith("backBone."):
+                parts = k.split(".")
+                try:
+                    idx = int(parts[1])
+                    res_block_indices.add(idx)
+                except Exception:
+                    pass
+        num_res_blocks = max(res_block_indices) + 1 if res_block_indices else entry.num_res_blocks
+        return num_res_blocks, hidden_channels
+
+    def infer_transformer_params(sd):
+        hidden = sd.get("token_embed.weight", None)
+        hidden_dim = hidden.shape[0] if hidden is not None else entry.num_hidden_channels
+        layer_indices = set()
+        for k in sd.keys():
+            if k.startswith("encoder.layers"):
+                parts = k.split(".")
+                try:
+                    layer_indices.add(int(parts[2]))
+                except Exception:
+                    pass
+        num_layers = max(layer_indices) + 1 if layer_indices else entry.num_transformer_layers
+        # heads hard to infer; fall back to entry
+        return num_layers, hidden_dim
+
+    def make_model(e: ModelEntry):
+        if e.arch == "transformer":
+            return TransformerNet(
+                game,
+                e.num_hidden_channels,
+                e.num_transformer_layers,
+                e.num_attention_heads,
+                device,
+            )
+        elif e.arch == "conv":
+            return ConvNet(game, e.num_hidden_channels, device)
+        else:
+            return ResNet(game, e.num_res_blocks, e.num_hidden_channels, device)
+
+    model = make_model(entry)
+    try:
+        model.load_state_dict(state_dict)
+    except RuntimeError:
+        # Retry with inferred shapes
+        if entry.arch == "transformer":
+            inferred_layers, inferred_hidden = infer_transformer_params(state_dict)
+            entry.num_transformer_layers = inferred_layers
+            entry.num_hidden_channels = inferred_hidden
+        elif entry.arch == "resnet":
+            inferred_blocks, inferred_hidden = infer_resnet_params(state_dict)
+            entry.num_res_blocks = inferred_blocks
+            entry.num_hidden_channels = inferred_hidden
+        elif entry.arch == "conv":
+            w = state_dict.get("features.0.weight", None)
+            entry.num_hidden_channels = w.shape[0] if w is not None else entry.num_hidden_channels
+        model = make_model(entry)
+        model.load_state_dict(state_dict)
+
     model.eval()
     return model
 
