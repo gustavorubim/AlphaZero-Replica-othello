@@ -41,6 +41,7 @@ class ModelEntry:
     eval_num_searches: int
     eval_temperature: float
     eval_c_puct: float
+    is_baseline: bool = False
 
 
 def parse_int(val, default):
@@ -90,6 +91,7 @@ def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
                     eval_num_searches=parse_int(row.get("eval_num_searches") or row.get("num_searches"), 120),
                     eval_temperature=parse_float(row.get("eval_temperature"), 0.1),
                     eval_c_puct=parse_float(row.get("eval_c_puct") or row.get("C"), 2.5),
+                    is_baseline=False,
                 )
             )
     return entries
@@ -191,17 +193,126 @@ class MCTSAgent(Agent):
         return action
 
 
+class RandomAgent(Agent):
+    def __init__(self, game):
+        self.game = game
+
+    def select_action(self, state, player):
+        valid = self.game.get_valid_moves(state)
+        probs = valid.astype(np.float64)
+        probs /= probs.sum()
+        action = int(np.random.choice(len(valid), p=probs))
+        return action
+
+
+class GreedyMobilityAgent(Agent):
+    """Pick the move that maximizes next-player mobility (num valid moves)."""
+
+    def __init__(self, game):
+        self.game = game
+
+    def select_action(self, state, player):
+        valid = self.game.get_valid_moves(state)
+        actions = np.nonzero(valid)[0]
+        if len(actions) == 0:
+            return self.game.pass_action if hasattr(self.game, "pass_action") else 0
+        best = actions[0]
+        best_score = -1
+        for a in actions:
+            next_state = self.game.get_next_state(state.copy(), a, player)
+            next_state = self.game.change_perspective(next_state, self.game.get_opponent(player))
+            score = np.sum(self.game.get_valid_moves(next_state))
+            if score > best_score:
+                best_score = score
+                best = a
+        return best
+
+
+class MinimaxAgent(Agent):
+    """Minimax agent with alpha-beta pruning and simple heuristic (mobility + corners)."""
+
+    def __init__(self, game, depth=3):
+        self.game = game
+        self.depth = depth
+
+    def evaluate(self, state, player):
+        # Heuristic evaluation for Othello
+        my_moves = np.sum(self.game.get_valid_moves(state))
+        opp_state = self.game.change_perspective(state.copy(), -1)
+        opp_moves = np.sum(self.game.get_valid_moves(opp_state))
+        mobility = my_moves - opp_moves
+
+        corners = [(0, 0), (0, 7), (7, 0), (7, 7)]
+        my_corners = 0
+        opp_corners = 0
+        board = state 
+        for r, c in corners:
+            if board[r, c] == 1:
+                my_corners += 1
+            elif board[r, c] == -1:
+                opp_corners += 1
+        corner_score = my_corners - opp_corners
+        
+        my_discs = np.sum(board == 1)
+        opp_discs = np.sum(board == -1)
+        disc_score = my_discs - opp_discs
+        
+        return 10.0 * mobility + 100.0 * corner_score + 1.0 * disc_score
+
+    def negamax(self, state, depth, alpha, beta):
+        term_value, terminated = self.game.get_value_and_terminated(state, 0, 1) 
+        if terminated:
+            return term_value * 10000.0, None 
+
+        if depth == 0:
+            return self.evaluate(state, 1), None
+
+        valid = self.game.get_valid_moves(state)
+        actions = np.nonzero(valid)[0]
+        if len(actions) == 0:
+             return self.evaluate(state, 1), None
+
+        max_val = -float('inf')
+        best_action = actions[0]
+
+        np.random.shuffle(actions) 
+
+        for action in actions:
+            next_state = self.game.get_next_state(state.copy(), action, 1)
+            next_state_canonical = self.game.change_perspective(next_state, -1)
+            val, _ = self.negamax(next_state_canonical, depth - 1, -beta, -alpha)
+            val = -val
+            
+            if val > max_val:
+                max_val = val
+                best_action = action
+            alpha = max(alpha, val)
+            if alpha >= beta:
+                break
+        return max_val, best_action
+
+    def select_action(self, state, player):
+        canonical_state = self.game.change_perspective(state, player)
+        _, action = self.negamax(canonical_state, self.depth, -float('inf'), float('inf'))
+        return action
+
+
 def play_game(game, agent_a: Agent, agent_b: Agent) -> int:
     """
     Plays one game. Returns 1 if A wins, -1 if B wins, 0 if draw.
     """
     state = game.get_initial_state()
     player = 1
+    move_count = 0
     while True:
         action = agent_a.select_action(state, player) if player == 1 else agent_b.select_action(state, player)
         state = game.get_next_state(state, action, player)
+        move_count += 1
+        if move_count % 10 == 0:
+            print(f"    Move {move_count}...", end="\r")
         value, is_terminal = game.get_value_and_terminated(state, action, player)
         if is_terminal:
+            print(f"    Game finished in {move_count} moves.")
             return 1 if value > 0 else (-1 if value < 0 else 0)
         player = game.get_opponent(player)
 
@@ -221,22 +332,62 @@ def play_match(game, agent_a: Agent, agent_b: Agent, games_per_pair: int) -> int
             a_wins += 1
         elif outcome < 0:
             b_wins += 1
+    print(f"  Match {games_per_pair} games: {a_wins}-{b_wins} (A wins-B wins)")
     if a_wins > b_wins:
         return 1
     if b_wins > a_wins:
         return -1
     return 0
 
+    return 0
 
+
+def make_baseline_entries() -> List[ModelEntry]:
+    dummy_ckpt = Path("baseline")
+    baselines = [
+        ("baseline_random", "baseline_random"),
+        ("baseline_greedy", "baseline_greedy"),
+        ("baseline_minimax", "baseline_minimax"),
+    ]
+    entries: List[ModelEntry] = []
+    for sid, arch in baselines:
+        entries.append(
+            ModelEntry(
+                scenario_id=sid,
+                arch=arch,
+                num_res_blocks=0,
+                num_hidden_channels=0,
+                num_transformer_layers=0,
+                num_attention_heads=0,
+                checkpoint=dummy_ckpt,
+                eval_num_searches=0,
+                eval_temperature=0.0,
+                eval_c_puct=0.0,
+                is_baseline=True,
+            )
+        )
+    return entries
 def run_single_elim(entries: List[ModelEntry], args, device) -> Tuple[str, Dict[str, int]]:
     game = Othello()
-    models = {e.scenario_id: build_model(game, e, device) for e in entries}
-    agents = {e.scenario_id: MCTSAgent(game, e, models[e.scenario_id]) for e in entries}
+    models = {e.scenario_id: build_model(game, e, device) for e in entries if not e.is_baseline}
+    agents: Dict[str, Agent] = {}
+    for e in entries:
+        if e.is_baseline:
+            if e.arch == "baseline_random":
+                agents[e.scenario_id] = RandomAgent(game)
+            elif e.arch == "baseline_greedy":
+                agents[e.scenario_id] = GreedyMobilityAgent(game)
+            elif e.arch == "baseline_minimax":
+                agents[e.scenario_id] = MinimaxAgent(game, depth=2)
+        else:
+            agents[e.scenario_id] = MCTSAgent(game, e, models[e.scenario_id])
     match_wins: Dict[str, int] = {e.scenario_id: 0 for e in entries}
 
     bracket = [e.scenario_id for e in entries]
     random.shuffle(bracket)
+    round_idx = 1
     while len(bracket) > 1:
+        print(f"Round {round_idx}: {len(bracket)} participants")
         next_round = []
         if len(bracket) % 2 == 1:
             bye = bracket.pop()
@@ -244,6 +395,7 @@ def run_single_elim(entries: List[ModelEntry], args, device) -> Tuple[str, Dict[
         for i in range(0, len(bracket), 2):
             a_id = bracket[i]
             b_id = bracket[i + 1]
+            print(f" Playing {a_id} vs {b_id}...")
             outcome = play_match(game, agents[a_id], agents[b_id], args.games_per_pair)
             if outcome == 0:
                 winner = random.choice([a_id, b_id])
@@ -252,6 +404,7 @@ def run_single_elim(entries: List[ModelEntry], args, device) -> Tuple[str, Dict[
             match_wins[winner] += 1
             next_round.append(winner)
         bracket = next_round
+        round_idx += 1
     champion = bracket[0]
     match_wins[champion] += 1
     return champion, match_wins
@@ -265,9 +418,12 @@ def main():
     parser.add_argument("--games-per-pair", type=int, default=2, help="Games per matchup (best-of-N, alternating starters)")
     parser.add_argument("--trials", type=int, default=10, help="Number of independent single-elim tournaments to run")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="Device for eval")
+    parser.add_argument("--include-baselines", action="store_true", help="Include built-in baseline agents")
     args = parser.parse_args()
 
     entries = load_scenarios(args.csv, args.outputs_dir)
+    if args.include_baselines:
+        entries.extend(make_baseline_entries())
     if len(entries) < 2:
         print("Need at least two checkpoints to run a tournament.")
         return

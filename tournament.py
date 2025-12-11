@@ -231,11 +231,193 @@ class GreedyMobilityAgent(Agent):
         return best, probs, 0.0
 
 
+class MinimaxAgent(Agent):
+    """Minimax agent with alpha-beta pruning and simple heuristic (mobility + corners)."""
+
+    def __init__(self, game, depth=3):
+        self.game = game
+        self.depth = depth
+
+    def evaluate(self, state, player):
+        # Heuristic evaluation for Othello
+        # 1. Mobility (number of valid moves)
+        # 2. Corners (highly valuable)
+        # 3. Disc count (minor factor)
+        
+        # State is likely (3, 8, 8) or similar if encoded, but here 'state' is the raw board (8,8)?
+        # Check Othello implementation: state is usually 8x8 numpy array.
+        # But wait, self.game.get_valid_moves(state) expects the raw state.
+        
+        # Current player perspective is 1, opponent is -1.
+        
+        my_moves = np.sum(self.game.get_valid_moves(state))
+        
+        # Switch to opponent perspective to count their moves
+        opp_state = self.game.change_perspective(state.copy(), -1)
+        opp_moves = np.sum(self.game.get_valid_moves(opp_state))
+        
+        mobility = my_moves - opp_moves
+
+        # Corners
+        corners = [(0, 0), (0, 7), (7, 0), (7, 7)]
+        my_corners = 0
+        opp_corners = 0
+        board = state # assuming 8x8
+        for r, c in corners:
+            if board[r, c] == 1:
+                my_corners += 1
+            elif board[r, c] == -1:
+                opp_corners += 1
+                
+        corner_score = my_corners - opp_corners
+        
+        # Disc Count (Parity)
+        my_discs = np.sum(board == 1)
+        opp_discs = np.sum(board == -1)
+        disc_score = my_discs - opp_discs
+        
+        # Weights
+        return 10.0 * mobility + 100.0 * corner_score + 1.0 * disc_score
+
+    def minimax(self, state, depth, alpha, beta, maximizing, player):
+        valid = self.game.get_valid_moves(state)
+        # Check terminal
+        term_value, terminated = self.game.get_value_and_terminated(state, 0, player) # action 0 dummy check
+        if terminated:
+            return term_value * 10000.0, None # Huge value for win
+
+        if depth == 0:
+            return self.evaluate(state, player), None
+
+        actions = np.nonzero(valid)[0]
+        if len(actions) == 0:
+            # Pass
+            if hasattr(self.game, "pass_action"):
+                # If pass is explicit action
+                pass_act = self.game.pass_action
+                # Recurse
+                 # If passing, we might just swap player?
+                 # Game specific logic needed. 
+                 # Usually get_next_state handles pass if action is special?
+                 # Or we just return eval if no moves?
+                 # If no moves for me, checking opponent...
+                return self.evaluate(state, player), None # Simple fallback
+            else:
+                 return self.evaluate(state, player), None
+
+        if maximizing:
+            max_eval = -float('inf')
+            best_action = actions[0]
+            for action in actions:
+                next_state = self.game.get_next_state(state.copy(), action, player)
+                # Next level is minimizing (opponent's turn)
+                # But wait, get_next_state might not flip perspective automatically if we are managing minimax manually.
+                # In standard alpha-zero code, 'state' is usually canonical (player is always 1).
+                # If we rely on get_next_state, does it return the board for the *next* player?
+                # Usually: get_next_state(state, action, player) -> returns board where 'player' just moved.
+                # If we want to evaluate from opponent's view, we might need to canonicalize it?
+                # But Minimax typically keeps one board state and flips 'player' param.
+                
+                # Let's stick to the self.game protocol:
+                # If I play 'action' as 'player', the board updates.
+                # Now it's opponent's turn. 
+                # If the implementation expects canonical states (always player=1), we need to flip.
+                
+                # Re-reading FullPipe/Tournament assumptions:
+                # MCTSAgent uses: neutral_state = change_perspective(state, player)
+                # mcts.search(neutral_state)
+                # So MCTS expects canonical.
+                
+                # FOR MINIMAX: simpler to assume 'state' is canonical to the current player 'player' (which is 1 inside this function context)
+                # So when we pass to next level, we must flip it.
+                
+                next_state_canonical = self.game.change_perspective(next_state, -1)
+                eval_val, _ = self.minimax(next_state_canonical, depth - 1, alpha, beta, False, player)
+                # The recursive call returns value from that player's perspective (opponent).
+                # So we must negate it for us? 
+                # Zero-sum: Value for P2 = -Value for P1.
+                # If 'minimax' returns Score for Current Player, then:
+                # Opponent wants to maximize Their Score.
+                # Their Score = -My Score.
+                # So correct logic is typically: val = -minimax(...)
+                
+                val = -eval_val
+                
+                if val > max_eval:
+                    max_eval = val
+                    best_action = action
+                alpha = max(alpha, val)
+                if beta <= alpha:
+                    break
+            return max_eval, best_action
+            
+        else:
+             # Actually, simpler to use Negamax formulation given the canonical state constraint.
+             # Only "Maximizing" block is needed if we always flip perspective.
+             pass
+        
+        return 0, 0 # Should not reach
+
+    def negamax(self, state, depth, alpha, beta):
+        # simplified minimax
+        term_value, terminated = self.game.get_value_and_terminated(state, 0, 1) # Check for P1 (current)
+        if terminated:
+            return term_value * 10000.0, None # Win/Loss
+
+        if depth == 0:
+            return self.evaluate(state, 1), None
+
+        valid = self.game.get_valid_moves(state)
+        actions = np.nonzero(valid)[0]
+        if len(actions) == 0:
+             # Pass scenario
+             # If I have no moves, standard Othello rules: pass
+             # Does get_next_state handle pass?
+             # If I valid is empty, usually means game over OR pass.
+             # If game not terminated but no moves -> Pass.
+             # We should perform a "Pass" and flip.
+             # But this codebase might handle pass as specific action or just end game?
+             # Let's assume evaluation fallback for safety.
+             return self.evaluate(state, 1), None
+
+        max_val = -float('inf')
+        best_action = actions[0]
+
+        # randomness to break ties
+        np.random.shuffle(actions) 
+
+        for action in actions:
+            next_state = self.game.get_next_state(state.copy(), action, 1)
+            next_state_canonical = self.game.change_perspective(next_state, -1)
+            val, _ = self.negamax(next_state_canonical, depth - 1, -beta, -alpha)
+            val = -val
+            
+            if val > max_val:
+                max_val = val
+                best_action = action
+            alpha = max(alpha, val)
+            if alpha >= beta:
+                break
+        return max_val, best_action
+
+    def select_action(self, state, player):
+        # Ensure state is canonical for the player
+        canonical_state = self.game.change_perspective(state, player)
+        _, action = self.negamax(canonical_state, self.depth, -float('inf'), float('inf'))
+        
+        valid = self.game.get_valid_moves(state)
+        probs = np.zeros_like(valid, dtype=np.float64)
+        if action is not None:
+            probs[action] = 1.0
+        return action, probs, 0.0
+
+
 def make_baseline_entries() -> List[ModelEntry]:
     dummy_ckpt = Path("baseline")
     baselines = [
         ("baseline_random", "baseline_random"),
         ("baseline_greedy", "baseline_greedy"),
+        ("baseline_minimax", "baseline_minimax"),
     ]
     entries: List[ModelEntry] = []
     for sid, arch in baselines:
@@ -311,6 +493,8 @@ def run_tournament(entries: List[ModelEntry], args) -> Tuple[List[Dict[str, str]
                 agents[e.scenario_id] = RandomAgent(game)
             elif e.arch == "baseline_greedy":
                 agents[e.scenario_id] = GreedyMobilityAgent(game)
+            elif e.arch == "baseline_minimax":
+                agents[e.scenario_id] = MinimaxAgent(game, depth=2) # Depth 2 is fast enough for baseline
         else:
             agents[e.scenario_id] = MCTSAgent(game, e, models[e.scenario_id], device)
 

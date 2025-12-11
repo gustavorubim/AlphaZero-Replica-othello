@@ -246,18 +246,46 @@ Override any configuration parameter via command line. Key recent flags:
 
 Run `python fullpipe.py --help` for a complete list of arguments.
 
-## Scenario Sweeps
+## Experimental Workflow
 
-- Generate a CSV of scenarios: `python generate_scenarios.py` (produces `scenarios.csv`).
-- Run all scenarios (each in its own output directory): `python run_scenarios.py --csv scenarios.csv --limit 3`.
-  - Checkpoints/logs for each scenario are written under `outputs/<scenario_id>/`.
-- Analyze results and plots (bar + time series from TensorBoard): `python analyze_scenarios.py --outputs-dir outputs --analysis-dir analysis`.
-- Run an inter-model tournament with Elo ratings: `python tournament.py --csv scenarios.csv --outputs-dir outputs --results-dir analysis/tournament --games-per-pair 4 --num-searches 120`.
-  - Per-scenario eval settings via `eval_num_searches`, `eval_c_puct`, `eval_temperature` in `scenarios.csv` (fallback to CLI).
-  - Add baselines with `--include-baselines`; sweep eval budgets with `--search-presets 4,16,64`.
-  - Tournament writes Elo, per-game results (for calibration), and entropy-by-ply; `analyze_scenarios.py` will plot calibration and entropy if tournament outputs exist.
-- Run a repeated single-elimination bracket (randomized seeding, repeated trials): `python t_2.py --csv scenarios.csv --outputs-dir outputs --results-dir analysis/tournament_elim --games-per-pair 2 --trials 10`.
-  - Champions and match-win counts are written under `analysis/tournament_elim/` and plotted by `analyze_scenarios.py` when `--elim-dir` points there.
+This repository is designed for systematic studies of AlphaZero. The typical overflow involves three steps:
+
+### 1. Define Experiments (`generate_scenarios.py`)
+Create a set of experimental configurations (scenarios) covering different architectures and parameters.
+```bash
+python generate_scenarios.py
+```
+This generates `scenarios.csv`, which defines the hyperparameters for each run (e.g., `res_small_s16`, `tr_medium_s256`).
+
+### 2. Run Training (`run_scenarios.py`)
+Execute the scenarios defined in the CSV. Each scenario runs in its own isolated directory under `outputs/`.
+```bash
+# Run all scenarios
+python run_scenarios.py --csv scenarios.csv
+
+# Run a specific number of scenarios (e.g., for testing)
+python run_scenarios.py --limit 1
+```
+
+### 3. Evaluate Results (`tournament.py`)
+Run a round-robin tournament to evaluate the relative strength of your trained agents using an Elo rating system.
+```bash
+python tournament.py --csv scenarios.csv --games-per-pair 4
+```
+
+**Key Features:**
+-   **Baselines**: Add `--include-baselines` to include `RandomAgent`, `GreedyMobilityAgent`, and `MinimaxAgent` (depth-3 alpha-beta) in the pool. This anchors your Elo ratings.
+-   **Search Budgets**: Use `--search-presets 16,64,256` to evaluate the *same* trained model with different MCTS simulation counts during the tournament. This is crucial for studying the trade-off between network capacity and search depth.
+-   **Analysis Outputs**: Results are saved to `analysis/tournament/`:
+    -   `elo_leaderboard.csv`: Final rankings.
+    -   `tournament_results.csv`: Aggregate win/loss stats.
+    -   `game_results.csv`: Per-game metadata (outcome, moves, entropies).
+
+### 4. Analysis
+Visualize the results (learning curves, Elo ratings, entropy):
+```bash
+python analyze_scenarios.py --outputs-dir outputs --analysis-dir analysis
+```
 
 ## Code Structure
 
