@@ -314,6 +314,11 @@ def play_game(game, agent_a: Agent, agent_b: Agent) -> int:
         if is_terminal:
             print(f"    Game finished in {move_count} moves.")
             return 1 if value > 0 else (-1 if value < 0 else 0)
+        
+        if move_count > 200:
+            print(f"    Game terminated due to max moves ({move_count}).")
+            return 0
+            
         player = game.get_opponent(player)
 
 
