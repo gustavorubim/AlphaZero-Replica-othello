@@ -430,6 +430,29 @@ def play_match(game, agent_a: Agent, agent_b: Agent, name_a: str, name_b: str, g
         return -1
     return 0
 
+
+def visualize_round(bracket: List[str], round_idx: int) -> str:
+    """Generates an ASCII tree visualization of the current round's pairings."""
+    tree_lines = [f"Round {round_idx} Bracket:"]
+    
+    # Handle pairs
+    pair_count = len(bracket) // 2
+    for i in range(pair_count):
+        match_num = i + 1
+        p1 = bracket[2 * i]
+        p2 = bracket[2 * i + 1]
+        tree_lines.append(f" ├── Match {match_num}")
+        tree_lines.append(f" │    ├── {p1}")
+        tree_lines.append(f" │    └── {p2}")
+        
+    # Handle bye
+    if len(bracket) % 2 == 1:
+        bye_player = bracket[-1]
+        tree_lines.append(f" └── Bye")
+        tree_lines.append(f"      └── {bye_player}")
+        
+    return "\n".join(tree_lines)
+
     return 0
 
 
@@ -479,6 +502,12 @@ def run_single_elim(entries: List[ModelEntry], args, device) -> Tuple[str, Dict[
     round_idx = 1
     history: List[str] = []
     
+    # Initial bracket visualization
+    tree_viz = visualize_round(bracket, round_idx)
+    print(tree_viz)
+    history.append(tree_viz)
+    history.append("-" * 40)
+    
     while len(bracket) > 1:
         msg = f"Round {round_idx}: {len(bracket)} participants"
         print(msg)
@@ -506,6 +535,21 @@ def run_single_elim(entries: List[ModelEntry], args, device) -> Tuple[str, Dict[
             next_round.append(winner)
         bracket = next_round
         round_idx += 1
+        
+        # Visualize next round bracket if there is one
+        if len(bracket) > 1:
+            tree_viz = visualize_round(bracket, round_idx)
+            print(tree_viz)
+            history.append(tree_viz)
+            history.append("-" * 40)
+        
+        # Visualize next round bracket if there is one
+        if len(bracket) > 1:
+            tree_viz = visualize_round(bracket, round_idx)
+            print(tree_viz)
+            history.append(tree_viz)
+            history.append("-" * 40)
+            
     champion = bracket[0]
     match_wins[champion] += 1
     
