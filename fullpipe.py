@@ -3,6 +3,14 @@
 # ═══════════════════════════════════════════════════════════════════════════════
 
 import copy
+import copy
+import os
+import warnings
+
+# Suppress annoying protobuf warnings
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+warnings.filterwarnings("ignore", category=UserWarning, module="google.protobuf")
+
 import numpy as np
 import torch
 import torch.nn as nn

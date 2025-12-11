@@ -17,7 +17,13 @@ Outputs (default under analysis/tournament_elim):
 import argparse
 import csv
 import math
+import os
 import random
+import warnings
+
+# Suppress annoying protobuf warnings
+os.environ["TF_CPP_MIN_LOG_LEVEL"] = "3"
+warnings.filterwarnings("ignore", category=UserWarning, module="google.protobuf")
 import re
 from dataclasses import dataclass
 from pathlib import Path
