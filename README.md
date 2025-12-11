@@ -92,11 +92,33 @@ graph TD
     cd AlphaZeroFromScratch-main
     ```
 
-2.  Install the required dependencies. It is recommended to use a virtual environment.
+2.  Create a Python environment and install dependencies with **uv** (recommended).
+
+    Prereqs: Python 3.10+ and uv installed.
+    - Install uv (once): `curl -LsSf https://astral.sh/uv/install.sh | sh`
+      - Or via Homebrew: `brew install uv`
+
+    Then from the repo root:
     ```bash
-    pip install torch numpy tqdm flask
-    # For TensorBoard logging
-    pip install tensorboard
+    # Create and activate a local virtualenv in .venv
+    uv venv
+    source .venv/bin/activate  # zsh/bash
+
+    # Install exact deps from requirements.txt
+    uv pip install -r requirements.txt
+    ```
+
+    Sanity check:
+    ```bash
+    python -c "import torch; print(torch.__version__)"
+    python fullpipe.py --help
+    ```
+
+    If you prefer pip/venv instead of uv:
+    ```bash
+    python -m venv .venv
+    source .venv/bin/activate
+    pip install -r requirements.txt
     ```
 
 ### Training a Model
