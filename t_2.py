@@ -318,7 +318,7 @@ def render_board(state):
     print()
 
 
-def play_game(game, agent_a: Agent, agent_b: Agent, animate: bool = False) -> int:
+def play_game(game, agent_a: Agent, agent_b: Agent, animate: bool = False, context: str = "") -> int:
     """
     Plays one game. Returns 1 if A wins, -1 if B wins, 0 if draw.
     """
@@ -327,6 +327,7 @@ def play_game(game, agent_a: Agent, agent_b: Agent, animate: bool = False) -> in
     move_count = 0
     if animate:
         os.system("cls" if os.name == "nt" else "clear")
+        print(context)
         print(f"Start Game: A (X) vs B (O)")
         render_board(state)
         time.sleep(0.5)
@@ -338,34 +339,42 @@ def play_game(game, agent_a: Agent, agent_b: Agent, animate: bool = False) -> in
         
         if animate:
             os.system("cls" if os.name == "nt" else "clear")
-            print(f"Move {move_count}, Player {player}")
+            print(context)
+            print(f"Move {move_count}, Player {player} ({'X' if player==1 else 'O'})")
             render_board(state)
             time.sleep(0.2)
         elif move_count % 10 == 0:
             print(f"    Move {move_count}...", end="\r")
         value, is_terminal = game.get_value_and_terminated(state, action, player)
         if is_terminal:
-            print(f"    Game finished in {move_count} moves.")
+            if animate:
+                print(f"    Game finished in {move_count} moves. Winner: {value}")
+                time.sleep(2.0)
+            else:
+                print(f"    Game finished in {move_count} moves.")
             return 1 if value > 0 else (-1 if value < 0 else 0)
         
         if move_count > 200:
             print(f"    Game terminated due to max moves ({move_count}).")
+            if animate:
+                time.sleep(2.0)
             return 0
             
         player = game.get_opponent(player)
 
 
-def play_match(game, agent_a: Agent, agent_b: Agent, games_per_pair: int, animate: bool = False) -> int:
+def play_match(game, agent_a: Agent, agent_b: Agent, games_per_pair: int, animate: bool = False, context: str = "") -> int:
     """
     Plays best-of-N (games_per_pair). Returns 1 if A wins majority, -1 if B, 0 if tie.
     Alternate starters each game.
     """
     a_wins = b_wins = 0
     for g in range(games_per_pair):
+        game_ctx = f"{context} | Game {g+1}/{games_per_pair}"
         if g % 2 == 0:
-            outcome = play_game(game, agent_a, agent_b, animate)
+            outcome = play_game(game, agent_a, agent_b, animate, context=game_ctx)
         else:
-            outcome = -play_game(game, agent_b, agent_a, animate)
+            outcome = -play_game(game, agent_b, agent_a, animate, context=game_ctx)
         if outcome > 0:
             a_wins += 1
         elif outcome < 0:
@@ -433,8 +442,9 @@ def run_single_elim(entries: List[ModelEntry], args, device) -> Tuple[str, Dict[
         for i in range(0, len(bracket), 2):
             a_id = bracket[i]
             b_id = bracket[i + 1]
+            match_desc = f"Round {round_idx} | {a_id} vs {b_id}"
             print(f" Playing {a_id} vs {b_id}...")
-            outcome = play_match(game, agents[a_id], agents[b_id], args.games_per_pair, args.animate)
+            outcome = play_match(game, agents[a_id], agents[b_id], args.games_per_pair, args.animate, context=match_desc)
             if outcome == 0:
                 winner = random.choice([a_id, b_id])
             else:
