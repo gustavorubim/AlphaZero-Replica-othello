@@ -691,13 +691,13 @@ class MCTS:
         self.game = game
         self.args = args
         self.model = model
-        self.use_amp = bool(args.get('use_amp', False) and self.model.device.type == 'cuda')
+        self.use_amp = bool(args.get('use_amp', False) and self.model.device.type in ('cuda', 'mps'))
         
     @torch.no_grad()
     def search(self, state):
         root = Node(self.game, self.args, state, visit_count=1)
         
-        with torch.amp.autocast('cuda', enabled=self.use_amp):
+        with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
             policy, _ = self.model(
                 torch.tensor(self.game.get_encoded_state(state), device=self.model.device).unsqueeze(0)
             )
@@ -719,7 +719,7 @@ class MCTS:
             value = self.game.get_opponent_value(value)
             
             if not is_terminal:
-                with torch.amp.autocast('cuda', enabled=self.use_amp):
+                with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
                     policy, value = self.model(
                         torch.tensor(self.game.get_encoded_state(node.state), device=self.model.device).unsqueeze(0)
                     )
@@ -751,8 +751,8 @@ class AlphaZero:
         self.game = game
         self.args = args
         self.mcts = MCTS(game, args, model)
-        self.use_amp = bool(self.args.get('use_amp', False) and self.model.device.type == 'cuda')
-        self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp)
+        self.use_amp = bool(self.args.get('use_amp', False) and self.model.device.type in ('cuda', 'mps'))
+        self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp and self.model.device.type == 'cuda')
         self.memory = deque(maxlen=self.args.get('memory_size', 100000))
         
     def selfPlay(self):
@@ -807,7 +807,7 @@ class AlphaZero:
             policy_targets = policy_targets.to(self.model.device, non_blocking=True)
             value_targets = value_targets.to(self.model.device, non_blocking=True)
 
-            with torch.amp.autocast('cuda', enabled=self.use_amp):
+            with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
                 out_policy, out_value = self.model(state)
 
                 policy_loss = F.cross_entropy(out_policy, policy_targets)
@@ -815,7 +815,7 @@ class AlphaZero:
                 loss = policy_loss + value_loss
 
             self.optimizer.zero_grad()
-            if self.use_amp:
+            if self.use_amp and self.scaler.is_enabled():
                 self.scaler.scale(loss).backward()
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
@@ -841,11 +841,11 @@ class MCTSParallel:
         self.game = game
         self.args = args
         self.model = model
-        self.use_amp = bool(args.get('use_amp', False) and self.model.device.type == 'cuda')
+        self.use_amp = bool(args.get('use_amp', False) and self.model.device.type in ('cuda', 'mps'))
         
     @torch.no_grad()
     def search(self, states, spGames):
-        with torch.amp.autocast('cuda', enabled=self.use_amp):
+        with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
             policy, _ = self.model(
                 torch.tensor(self.game.get_encoded_state(states), device=self.model.device)
             )
@@ -867,7 +867,7 @@ class MCTSParallel:
             mapping_indices = [idx for idx, _ in pending_items]
             states_batch = np.stack([spGames[idx].node.state for idx in mapping_indices])
 
-            with torch.amp.autocast('cuda', enabled=self.use_amp):
+            with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
                 policy_logits, value_out = self.model(
                     torch.tensor(self.game.get_encoded_state(states_batch), device=self.model.device)
                 )
@@ -927,8 +927,8 @@ class AlphaZeroParallel:
         self.args = args
         self.mcts = MCTSParallel(game, args, model)
         self.writer = writer  # TensorBoard SummaryWriter
-        self.use_amp = bool(self.args.get('use_amp', False) and self.model.device.type == 'cuda')
-        self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp)
+        self.use_amp = bool(self.args.get('use_amp', False) and self.model.device.type in ('cuda', 'mps'))
+        self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp and self.model.device.type == 'cuda')
         self.memory = deque(maxlen=self.args.get('memory_size', 100000))
         self.best_model_state = copy.deepcopy(self.model.state_dict())
         
@@ -1040,7 +1040,7 @@ class AlphaZeroParallel:
             policy_targets = policy_targets.to(self.model.device, non_blocking=True)
             value_targets = value_targets.to(self.model.device, non_blocking=True)
 
-            with torch.amp.autocast('cuda', enabled=self.use_amp):
+            with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
                 out_policy, out_value = self.model(state)
 
                 policy_loss = F.cross_entropy(out_policy, policy_targets)
@@ -1048,7 +1048,7 @@ class AlphaZeroParallel:
                 loss = policy_loss + value_loss
 
             self.optimizer.zero_grad()
-            if self.use_amp:
+            if self.use_amp and self.scaler.is_enabled():
                 self.scaler.scale(loss).backward()
                 self.scaler.step(self.optimizer)
                 self.scaler.update()
@@ -1565,7 +1565,7 @@ def parse_args() -> argparse.Namespace:
 
     # System
     parser.add_argument('--device', type=str, default='auto',
-                       choices=['cuda', 'cpu', 'auto'],
+                       choices=['cuda', 'cpu', 'mps', 'auto'],
                        help='Device to use (default: auto-detect)')
     parser.add_argument('--seed', type=int, default=0,
                        help='Random seed for reproducibility')
@@ -1651,7 +1651,12 @@ def main():
 
     # Setup device
     if args.device == 'auto':
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if torch.cuda.is_available():
+            device = torch.device("cuda")
+        elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            device = torch.device("mps")
+        else:
+            device = torch.device("cpu")
     else:
         device = torch.device(args.device)
 
@@ -1663,6 +1668,11 @@ def main():
             torch.backends.cudnn.benchmark = True
             torch.backends.cudnn.deterministic = False
             logger.info("  cudnn.benchmark: enabled")
+    elif device.type == 'mps':
+        logger.info("  Apple Metal (MPS) backend enabled")
+        if config.get('pin_memory', True):
+            logger.info("  pin_memory disabled for MPS")
+            config['pin_memory'] = False
 
     # Create model
     arch = config.get('arch', 'resnet')
