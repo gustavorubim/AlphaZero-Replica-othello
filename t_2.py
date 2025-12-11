@@ -22,6 +22,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
+import time
+import os
 
 import numpy as np
 import torch
@@ -297,18 +299,49 @@ class MinimaxAgent(Agent):
         return action
 
 
-def play_game(game, agent_a: Agent, agent_b: Agent) -> int:
+def render_board(state):
+    """Simple ASCII render of the Othello board."""
+    # Assuming standard Othello 8x8
+    rows, cols = state.shape
+    print("  " + " ".join(str(c) for c in range(cols)))
+    for r in range(rows):
+        line = [str(r)]
+        for c in range(cols):
+            val = state[r, c]
+            if val == 1:
+                line.append("X") # Player 1 (Black/Current)
+            elif val == -1:
+                line.append("O") # Player -1 (White/Opponent)
+            else:
+                line.append(".")
+        print(" ".join(line))
+    print()
+
+
+def play_game(game, agent_a: Agent, agent_b: Agent, animate: bool = False) -> int:
     """
     Plays one game. Returns 1 if A wins, -1 if B wins, 0 if draw.
     """
     state = game.get_initial_state()
     player = 1
     move_count = 0
+    if animate:
+        os.system("cls" if os.name == "nt" else "clear")
+        print(f"Start Game: A (X) vs B (O)")
+        render_board(state)
+        time.sleep(0.5)
+
     while True:
         action = agent_a.select_action(state, player) if player == 1 else agent_b.select_action(state, player)
         state = game.get_next_state(state, action, player)
         move_count += 1
-        if move_count % 10 == 0:
+        
+        if animate:
+            os.system("cls" if os.name == "nt" else "clear")
+            print(f"Move {move_count}, Player {player}")
+            render_board(state)
+            time.sleep(0.2)
+        elif move_count % 10 == 0:
             print(f"    Move {move_count}...", end="\r")
         value, is_terminal = game.get_value_and_terminated(state, action, player)
         if is_terminal:
@@ -322,7 +355,7 @@ def play_game(game, agent_a: Agent, agent_b: Agent) -> int:
         player = game.get_opponent(player)
 
 
-def play_match(game, agent_a: Agent, agent_b: Agent, games_per_pair: int) -> int:
+def play_match(game, agent_a: Agent, agent_b: Agent, games_per_pair: int, animate: bool = False) -> int:
     """
     Plays best-of-N (games_per_pair). Returns 1 if A wins majority, -1 if B, 0 if tie.
     Alternate starters each game.
@@ -330,9 +363,9 @@ def play_match(game, agent_a: Agent, agent_b: Agent, games_per_pair: int) -> int
     a_wins = b_wins = 0
     for g in range(games_per_pair):
         if g % 2 == 0:
-            outcome = play_game(game, agent_a, agent_b)
+            outcome = play_game(game, agent_a, agent_b, animate)
         else:
-            outcome = -play_game(game, agent_b, agent_a)
+            outcome = -play_game(game, agent_b, agent_a, animate)
         if outcome > 0:
             a_wins += 1
         elif outcome < 0:
@@ -401,7 +434,7 @@ def run_single_elim(entries: List[ModelEntry], args, device) -> Tuple[str, Dict[
             a_id = bracket[i]
             b_id = bracket[i + 1]
             print(f" Playing {a_id} vs {b_id}...")
-            outcome = play_match(game, agents[a_id], agents[b_id], args.games_per_pair)
+            outcome = play_match(game, agents[a_id], agents[b_id], args.games_per_pair, args.animate)
             if outcome == 0:
                 winner = random.choice([a_id, b_id])
             else:
@@ -424,6 +457,7 @@ def main():
     parser.add_argument("--trials", type=int, default=10, help="Number of independent single-elim tournaments to run")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="Device for eval")
     parser.add_argument("--include-baselines", action="store_true", help="Include built-in baseline agents")
+    parser.add_argument("--animate", action="store_true", help="Visualize the games in terminal")
     args = parser.parse_args()
 
     entries = load_scenarios(args.csv, args.outputs_dir)
