@@ -200,7 +200,9 @@ class RandomAgent(Agent):
         self.game = game
 
     def select_action(self, state, player):
-        valid = self.game.get_valid_moves(state)
+        # Ensure state is from perspective of 'player' (who becomes 1)
+        canonical_state = self.game.change_perspective(state, player)
+        valid = self.game.get_valid_moves(canonical_state)
         probs = valid.astype(np.float64)
         probs /= probs.sum()
         action = int(np.random.choice(len(valid), p=probs))
@@ -214,16 +216,31 @@ class GreedyMobilityAgent(Agent):
         self.game = game
 
     def select_action(self, state, player):
-        valid = self.game.get_valid_moves(state)
+        # Ensure state is from perspective of 'player' (who becomes 1)
+        canonical_state = self.game.change_perspective(state, player)
+        valid = self.game.get_valid_moves(canonical_state)
         actions = np.nonzero(valid)[0]
         if len(actions) == 0:
             return self.game.pass_action if hasattr(self.game, "pass_action") else 0
+        
         best = actions[0]
         best_score = -1
+        
+        # Greedy: Pick move that gives OPPONENT the most moves (or least? usually greedy maximizes own immediate gain / minimizes opponent)
+        # The user's original logic maximized opponent mobility valid moves sum.
+        # Let's keep it consistent, but fix perspective.
+        
         for a in actions:
-            next_state = self.game.get_next_state(state.copy(), a, player)
-            next_state = self.game.change_perspective(next_state, self.game.get_opponent(player))
-            score = np.sum(self.game.get_valid_moves(next_state))
+            # Predict next state from raw state perspective
+            # But get_next_state expects raw state. 
+            # We have raw state available as `state`.
+            next_state_raw = self.game.get_next_state(state.copy(), a, player)
+            
+            # Now we want to check opponent's mobility. 
+            # Opponent is -player. We need their perspective (where they act as 1).
+            opp_perspective = self.game.change_perspective(next_state_raw, self.game.get_opponent(player))
+            
+            score = np.sum(self.game.get_valid_moves(opp_perspective))
             if score > best_score:
                 best_score = score
                 best = a
