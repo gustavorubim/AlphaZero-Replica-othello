@@ -87,6 +87,29 @@ def normalize_policy(policy: np.ndarray, valid_moves: np.ndarray) -> np.ndarray:
     return np.ones_like(policy) / policy.size
 
 
+def normalize_policy_torch(policy: torch.Tensor, valid_moves: torch.Tensor) -> torch.Tensor:
+    """
+    Torch version of normalize_policy. Expects batched tensors on the same device.
+
+    Args:
+        policy: (B, A) probabilities.
+        valid_moves: (B, A) binary mask (0/1).
+    """
+    policy = policy * valid_moves
+    sums = policy.sum(dim=1, keepdim=True)
+    valid_sums = valid_moves.sum(dim=1, keepdim=True)
+
+    uniform_valid = valid_moves / valid_sums.clamp(min=1.0)
+    uniform_all = torch.full_like(policy, 1.0 / policy.size(1))
+
+    out = torch.where(
+        sums > 0,
+        policy / sums.clamp(min=1e-12),
+        torch.where(valid_sums > 0, uniform_valid, uniform_all),
+    )
+    return out
+
+
 def format_time(seconds: float) -> str:
     """Format seconds into human-readable string (e.g., '02:15:30')."""
     hours = int(seconds // 3600)
@@ -701,10 +724,22 @@ class MCTS:
             policy, _ = self.model(
                 torch.tensor(self.game.get_encoded_state(state), device=self.model.device).unsqueeze(0)
             )
-        policy = torch.softmax(policy, axis=1).squeeze(0).cpu().numpy()
-        policy = (1 - self.args['dirichlet_epsilon']) * policy + self.args['dirichlet_epsilon'] \
-            * np.random.dirichlet([self.args['dirichlet_alpha']] * self.game.action_size)
-        
+        policy_probs = torch.softmax(policy, dim=1)
+        if float(self.args['dirichlet_epsilon']) > 0:
+            try:
+                concentration = torch.full(
+                    (self.game.action_size,),
+                    float(self.args['dirichlet_alpha']),
+                    device=self.model.device,
+                    dtype=policy_probs.dtype,
+                )
+                noise = torch.distributions.Dirichlet(concentration).sample((1,))
+                eps = float(self.args['dirichlet_epsilon'])
+                policy_probs = (1 - eps) * policy_probs + eps * noise
+            except Exception:
+                pass
+
+        policy = policy_probs.squeeze(0).cpu().numpy()
         valid_moves = self.game.get_valid_moves(state)
         policy = normalize_policy(policy, valid_moves)
         root.expand(policy)
@@ -723,7 +758,8 @@ class MCTS:
                     policy, value = self.model(
                         torch.tensor(self.game.get_encoded_state(node.state), device=self.model.device).unsqueeze(0)
                     )
-                policy = torch.softmax(policy, axis=1).squeeze(0).cpu().numpy()
+                policy_probs = torch.softmax(policy, dim=1)
+                policy = policy_probs.squeeze(0).cpu().numpy()
                 valid_moves = self.game.get_valid_moves(node.state)
                 policy = normalize_policy(policy, valid_moves)
                 value = value.item()
@@ -842,6 +878,8 @@ class MCTSParallel:
         self.args = args
         self.model = model
         self.use_amp = bool(args.get('use_amp', False) and self.model.device.type in ('cuda', 'mps'))
+        self._dirichlet_alpha = float(self.args['dirichlet_alpha'])
+        self._dirichlet_epsilon = float(self.args['dirichlet_epsilon'])
         
     @torch.no_grad()
     def search(self, states, spGames):
@@ -849,9 +887,22 @@ class MCTSParallel:
         state_tensor = torch.from_numpy(encoded_states).to(self.model.device)
         with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
             policy_logits, _ = self.model(state_tensor)
-        policy = torch.softmax(policy_logits, dim=1).cpu().numpy()
-        policy = (1 - self.args['dirichlet_epsilon']) * policy + self.args['dirichlet_epsilon'] \
-            * np.random.dirichlet([self.args['dirichlet_alpha']] * self.game.action_size, size=policy.shape[0])
+
+        policy_probs = torch.softmax(policy_logits, dim=1)
+        if self._dirichlet_epsilon > 0:
+            try:
+                concentration = torch.full(
+                    (self.game.action_size,),
+                    self._dirichlet_alpha,
+                    device=self.model.device,
+                    dtype=policy_probs.dtype,
+                )
+                noise = torch.distributions.Dirichlet(concentration).sample((policy_probs.size(0),))
+                policy_probs = (1 - self._dirichlet_epsilon) * policy_probs + self._dirichlet_epsilon * noise
+            except Exception:
+                pass
+
+        policy = policy_probs.cpu().numpy()
         
         for i, spg in enumerate(spGames):
             spg_policy = policy[i]
@@ -874,6 +925,7 @@ class MCTSParallel:
 
             # Combine policy probs and values so we only transfer once.
             policy_probs = torch.softmax(policy_logits, dim=1)
+
             combined = torch.cat([policy_probs, value_out], dim=1).float()
             combined_cpu = combined.cpu().numpy()
             policy_batch = combined_cpu[:, :self.game.action_size]
@@ -883,7 +935,6 @@ class MCTSParallel:
                 node = spGames[mapping_idx].node
                 spg_policy = policy_batch[local_idx]
                 spg_value = float(value_batch[local_idx, 0])
-
                 valid_moves = self.game.get_valid_moves(node.state)
                 spg_policy = normalize_policy(spg_policy, valid_moves)
 
