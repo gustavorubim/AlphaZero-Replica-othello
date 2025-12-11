@@ -159,7 +159,49 @@ if NUMBA_AVAILABLE:
 
         if np.sum(valid[:pass_action]) == 0:
             valid[pass_action] = 1
+        if np.sum(valid[:pass_action]) == 0:
+            valid[pass_action] = 1
         return valid
+
+
+    @njit
+    def _othello_next_state_numba(state, action, player):
+        """
+        Numba-accelerated get_next_state for Othello.
+        Modifies state in-place and returns it.
+        """
+        rows, cols = state.shape
+        pass_action = rows * cols
+        
+        if action == pass_action:
+            return state
+            
+        row = action // cols
+        col = action % cols
+        
+        state[row, col] = player
+        
+        for dr, dc in _OTHELLO_DIRECTIONS:
+            r = row + dr
+            c = col + dc
+            path_len = 0
+            
+            # Trace path of opponent's pieces
+            while 0 <= r < rows and 0 <= c < cols and state[r, c] == -player:
+                r += dr
+                c += dc
+                path_len += 1
+            
+            # If path ends in own piece, flip everything in between
+            if path_len > 0 and 0 <= r < rows and 0 <= c < cols and state[r, c] == player:
+                r = row + dr
+                c = col + dc
+                for _ in range(path_len):
+                    state[r, c] = player
+                    r += dr
+                    c += dc
+                    
+        return state
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -351,6 +393,11 @@ class Othello:
         return to_flip
     
     def get_next_state(self, state, action, player):
+        if self.use_numba:
+            # Cast to int8 for numba logic just to be safe, though likely already correct type
+            # And modify properly. Numba func mutates in place.
+            return _othello_next_state_numba(state.astype(np.int8, copy=False), action, player)
+
         if action == self.pass_action:
             return state
         
