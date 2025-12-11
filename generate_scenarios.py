@@ -51,7 +51,7 @@ def main():
         "mcts_async": False,
         "arena_games": 0,
         "memory_size": 200000,
-        "data_loader_workers": 2,
+        "data_loader_workers": 1,
         "eval_temperature": 0.1,
         "eval_c_puct": 2.5,
     }
