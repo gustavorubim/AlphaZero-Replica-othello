@@ -638,8 +638,19 @@ class Node:
         best_child = None
         best_ucb = -np.inf
         
+        # Optimization: Precompute constants for this selection step
+        sqrt_visit = math.sqrt(self.visit_count)
+        cpuct = self.args['C']
+        
         for child in self.children:
-            ucb = self.get_ucb(child)
+            # Inline UCB calculation to avoid method call overhead and repeated srqt
+            if child.visit_count == 0:
+                q_value = 0
+            else:
+                q_value = 1 - ((child.value_sum / child.visit_count) + 1) / 2
+            
+            ucb = q_value + cpuct * (sqrt_visit / (child.visit_count + 1)) * child.prior
+            
             if ucb > best_ucb:
                 best_child = child
                 best_ucb = ucb
