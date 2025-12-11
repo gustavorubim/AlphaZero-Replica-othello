@@ -18,5 +18,6 @@ tr_large_s16,othello,transformer,100,512,64,320,16,0,224,8,4,0.001,0.0002,True,F
 tr_large_s64,othello,transformer,100,512,64,320,64,0,224,8,4,0.001,0.0002,True,False,False,64,0,200000,2,64,0.1,2.5
 tr_large_s256,othello,transformer,100,512,64,320,256,0,224,8,4,0.001,0.0002,True,False,False,64,0,200000,2,256,0.1,2.5
 res_medium_async_s128,othello,resnet,100,512,96,384,128,10,160,,,0.001,0.0002,True,False,True,96,0,200000,2,128,0.1,2.5
+tr_medium_async_s128,othello,transformer,100,512,96,384,128,0,192,6,4,0.001,0.0002,True,False,True,96,0,200000,2,128,0.1,2.5
 tr_medium_longtrain_s120,othello,transformer,5,768,64,384,120,0,192,6,4,0.001,0.0002,True,False,False,64,0,200000,2,120,0.1,2.5
 res_medium_longtrain_s120,othello,resnet,105,768,64,384,120,10,160,0,0,0.001,0.0002,True,False,False,64,0,200000,2,120,0.1,2.5

@@ -103,6 +103,24 @@ def main():
     })
     rows.append(async_cfg)
 
+    # Async variant: medium Transformer
+    async_tr_cfg = base.copy()
+    async_tr_cfg.update({
+        "arch": "transformer",
+        "num_transformer_layers": 6,
+        "num_attention_heads": 4,
+        "num_hidden_channels": 192,
+        "batch_size": 384,
+        "num_searches": 128,
+        "eval_num_searches": 128,
+        "num_parallel_games": 96,
+        "mcts_async": True,
+        "mcts_max_batch_size": 96,
+        "scenario_id": "tr_medium_async_s128",
+        "num_res_blocks": 0,
+    })
+    rows.append(async_tr_cfg)
+
     # Longer training variant: medium Transformer with more iterations/self-play
     long_cfg = base.copy()
     long_cfg.update({
