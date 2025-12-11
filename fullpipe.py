@@ -818,7 +818,7 @@ class MCTSParallel:
 
             for local_idx, mapping_idx in enumerate(mapping_indices):
                 node = spGames[mapping_idx].node
-                spg_policy, spg_value = policy_batch[local_idx], float(value_batch[local_idx])
+                spg_policy, spg_value = policy_batch[local_idx], value_batch[local_idx].item()
 
                 valid_moves = self.game.get_valid_moves(node.state)
                 spg_policy = normalize_policy(spg_policy, valid_moves)
