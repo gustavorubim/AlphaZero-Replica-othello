@@ -43,11 +43,11 @@ def main():
         "game": "othello",
         "num_iterations": 100,
         "num_selfplay_iterations": 512,
-        "num_parallel_games": 128, # Increased to 256 to saturate RTX 4070
+        "num_parallel_games": 512, # Massive batching for RTX 4070
         "learning_rate": 0.001,
         "weight_decay": 0.0002,
         "use_amp": True,
-        "use_compile": False,
+        "use_compile": False, # Try to compile model to reduce overhead
         "mcts_async": False,
         "arena_games": 0,
         "memory_size": 200000,
