@@ -299,11 +299,12 @@ class MinimaxAgent(Agent):
         return action
 
 
-def render_board(state):
+def render_board(state, return_string=False):
     """Simple ASCII render of the Othello board."""
     # Assuming standard Othello 8x8
     rows, cols = state.shape
-    print("  " + " ".join(str(c) for c in range(cols)))
+    lines = []
+    lines.append("  " + " ".join(str(c) for c in range(cols)))
     for r in range(rows):
         line = [str(r)]
         for c in range(cols):
@@ -314,19 +315,29 @@ def render_board(state):
                 line.append("O") # Player -1 (White/Opponent)
             else:
                 line.append(".")
-        print(" ".join(line))
+        lines.append(" ".join(line))
+    
+    board_str = "\n".join(lines)
+    if return_string:
+        return board_str
+    print(board_str)
     print()
 
 
-def play_game(game, agent_a: Agent, agent_b: Agent, animate: bool = False, context: str = "") -> int:
+def play_game(game, agent_a: Agent, agent_b: Agent, animate: bool = False, context: str = "", history: List[str] = None) -> int:
     """
     Plays one game. Returns 1 if A wins, -1 if B wins, 0 if draw.
     """
+    if history is None:
+        history = []
     state = game.get_initial_state()
     player = 1
     move_count = 0
     if animate:
         os.system("cls" if os.name == "nt" else "clear")
+        if history:
+            print("\n".join(history))
+            print("-" * 40)
         print(context)
         print(f"Start Game: A (X) vs B (O)")
         render_board(state)
@@ -339,6 +350,9 @@ def play_game(game, agent_a: Agent, agent_b: Agent, animate: bool = False, conte
         
         if animate:
             os.system("cls" if os.name == "nt" else "clear")
+            if history:
+                print("\n".join(history))
+                print("-" * 40)
             print(context)
             print(f"Move {move_count}, Player {player} ({'X' if player==1 else 'O'})")
             render_board(state)
@@ -347,15 +361,21 @@ def play_game(game, agent_a: Agent, agent_b: Agent, animate: bool = False, conte
             print(f"    Move {move_count}...", end="\r")
         value, is_terminal = game.get_value_and_terminated(state, action, player)
         if is_terminal:
+            msg = f"    Game finished in {move_count} moves. Winner: {value}"
             if animate:
-                print(f"    Game finished in {move_count} moves. Winner: {value}")
+                print(msg)
+                if history is not None:
+                    final_board = render_board(state, return_string=True)
+                    history.append(f"Final Board (Winner: {value}):")
+                    history.append(final_board)
                 time.sleep(2.0)
             else:
-                print(f"    Game finished in {move_count} moves.")
+                print(msg)
             return 1 if value > 0 else (-1 if value < 0 else 0)
         
         if move_count > 200:
-            print(f"    Game terminated due to max moves ({move_count}).")
+            msg = f"    Game terminated due to max moves ({move_count})."
+            print(msg)
             if animate:
                 time.sleep(2.0)
             return 0
@@ -363,7 +383,7 @@ def play_game(game, agent_a: Agent, agent_b: Agent, animate: bool = False, conte
         player = game.get_opponent(player)
 
 
-def play_match(game, agent_a: Agent, agent_b: Agent, games_per_pair: int, animate: bool = False, context: str = "") -> int:
+def play_match(game, agent_a: Agent, agent_b: Agent, games_per_pair: int, animate: bool = False, context: str = "", history: List[str] = None) -> int:
     """
     Plays best-of-N (games_per_pair). Returns 1 if A wins majority, -1 if B, 0 if tie.
     Alternate starters each game.
@@ -372,14 +392,19 @@ def play_match(game, agent_a: Agent, agent_b: Agent, games_per_pair: int, animat
     for g in range(games_per_pair):
         game_ctx = f"{context} | Game {g+1}/{games_per_pair}"
         if g % 2 == 0:
-            outcome = play_game(game, agent_a, agent_b, animate, context=game_ctx)
+            outcome = play_game(game, agent_a, agent_b, animate, context=game_ctx, history=history)
         else:
-            outcome = -play_game(game, agent_b, agent_a, animate, context=game_ctx)
+            outcome = -play_game(game, agent_b, agent_a, animate, context=game_ctx, history=history)
         if outcome > 0:
             a_wins += 1
         elif outcome < 0:
             b_wins += 1
-    print(f"  Match {games_per_pair} games: {a_wins}-{b_wins} (A wins-B wins)")
+            
+    result_msg = f"  Match {games_per_pair} games: {a_wins}-{b_wins} (A wins-B wins)"
+    print(result_msg)
+    if history is not None:
+        history.append(result_msg)
+        
     if a_wins > b_wins:
         return 1
     if b_wins > a_wins:
@@ -433,8 +458,13 @@ def run_single_elim(entries: List[ModelEntry], args, device) -> Tuple[str, Dict[
     bracket = [e.scenario_id for e in entries]
     random.shuffle(bracket)
     round_idx = 1
+    history: List[str] = []
+    
     while len(bracket) > 1:
-        print(f"Round {round_idx}: {len(bracket)} participants")
+        msg = f"Round {round_idx}: {len(bracket)} participants"
+        print(msg)
+        history.append(msg)
+        
         next_round = []
         if len(bracket) % 2 == 1:
             bye = bracket.pop()
@@ -443,8 +473,12 @@ def run_single_elim(entries: List[ModelEntry], args, device) -> Tuple[str, Dict[
             a_id = bracket[i]
             b_id = bracket[i + 1]
             match_desc = f"Round {round_idx} | {a_id} vs {b_id}"
-            print(f" Playing {a_id} vs {b_id}...")
-            outcome = play_match(game, agents[a_id], agents[b_id], args.games_per_pair, args.animate, context=match_desc)
+            
+            msg = f" Playing {a_id} vs {b_id}..."
+            print(msg)
+            history.append(msg)
+            
+            outcome = play_match(game, agents[a_id], agents[b_id], args.games_per_pair, args.animate, context=match_desc, history=history)
             if outcome == 0:
                 winner = random.choice([a_id, b_id])
             else:
@@ -455,6 +489,11 @@ def run_single_elim(entries: List[ModelEntry], args, device) -> Tuple[str, Dict[
         round_idx += 1
     champion = bracket[0]
     match_wins[champion] += 1
+    
+    msg = f"Champion: {champion}"
+    print(msg)
+    history.append(msg)
+    
     return champion, match_wins
 
 
