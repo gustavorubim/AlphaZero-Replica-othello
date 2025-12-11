@@ -41,7 +41,7 @@ def main():
 
     base = {
         "game": "othello",
-        "num_iterations": 3,
+        "num_iterations": 100,
         "num_selfplay_iterations": 512,
         "num_parallel_games": 64,
         "learning_rate": 0.001,
@@ -120,6 +120,24 @@ def main():
         "mcts_max_batch_size": base["num_parallel_games"],
     })
     rows.append(long_cfg)
+
+    # Longer training variant: medium ResNet equivalent
+    long_res_cfg = base.copy()
+    long_res_cfg.update({
+        "arch": "resnet",
+        "num_res_blocks": 10,
+        "num_hidden_channels": 160,
+        "batch_size": 384,
+        "num_transformer_layers": 0,
+        "num_attention_heads": 0,
+        "num_searches": 120,
+        "eval_num_searches": 120,
+        "num_iterations": 105, # Slightly more than base to match 'long' idea if base is 100
+        "num_selfplay_iterations": 768,
+        "scenario_id": "res_medium_longtrain_s120",
+        "mcts_max_batch_size": base["num_parallel_games"],
+    })
+    rows.append(long_res_cfg)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", newline="") as f:
