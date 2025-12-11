@@ -845,11 +845,11 @@ class MCTSParallel:
         
     @torch.no_grad()
     def search(self, states, spGames):
+        encoded_states = self.game.get_encoded_state(states)
+        state_tensor = torch.from_numpy(encoded_states).to(self.model.device)
         with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
-            policy, _ = self.model(
-                torch.tensor(self.game.get_encoded_state(states), device=self.model.device)
-            )
-        policy = torch.softmax(policy, axis=1).cpu().numpy()
+            policy_logits, _ = self.model(state_tensor)
+        policy = torch.softmax(policy_logits, dim=1).cpu().numpy()
         policy = (1 - self.args['dirichlet_epsilon']) * policy + self.args['dirichlet_epsilon'] \
             * np.random.dirichlet([self.args['dirichlet_alpha']] * self.game.action_size, size=policy.shape[0])
         
@@ -866,17 +866,23 @@ class MCTSParallel:
         def _expand_pending(pending_items):
             mapping_indices = [idx for idx, _ in pending_items]
             states_batch = np.stack([spGames[idx].node.state for idx in mapping_indices])
+            encoded_batch = self.game.get_encoded_state(states_batch)
+            batch_tensor = torch.from_numpy(encoded_batch).to(self.model.device)
 
             with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
-                policy_logits, value_out = self.model(
-                    torch.tensor(self.game.get_encoded_state(states_batch), device=self.model.device)
-                )
-            policy_batch = torch.softmax(policy_logits, axis=1).cpu().numpy()
-            value_batch = value_out.cpu().numpy()
+                policy_logits, value_out = self.model(batch_tensor)
+
+            # Combine policy probs and values so we only transfer once.
+            policy_probs = torch.softmax(policy_logits, dim=1)
+            combined = torch.cat([policy_probs, value_out], dim=1).float()
+            combined_cpu = combined.cpu().numpy()
+            policy_batch = combined_cpu[:, :self.game.action_size]
+            value_batch = combined_cpu[:, self.game.action_size:]
 
             for local_idx, mapping_idx in enumerate(mapping_indices):
                 node = spGames[mapping_idx].node
-                spg_policy, spg_value = policy_batch[local_idx], value_batch[local_idx].item()
+                spg_policy = policy_batch[local_idx]
+                spg_value = float(value_batch[local_idx, 0])
 
                 valid_moves = self.game.get_valid_moves(node.state)
                 spg_policy = normalize_policy(spg_policy, valid_moves)
