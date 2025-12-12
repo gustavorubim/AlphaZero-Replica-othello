@@ -42,7 +42,7 @@ def main():
 
     base = {
         "game": "othello",
-        "num_iterations": 100,
+        "num_iterations": 10,
         "num_selfplay_iterations": 512,
         # Tuned on RTX 4070 after MCTS CPU optimizations: 384–512 parallel games tends to
         # maximize self-play moves/sec. Use 256 if you hit CPU/RAM limits.
@@ -57,7 +57,7 @@ def main():
         # Async batching improves throughput at high parallelism
         "mcts_async": True,
         "arena_games": 0,
-        "memory_size": 200000,
+        "memory_size": 100000,
         "data_loader_workers": 1,
         "eval_temperature": 0.1,
         "eval_c_puct": 2.5,

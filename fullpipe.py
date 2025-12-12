@@ -1520,6 +1520,9 @@ class AlphaZeroParallel:
         if len(memory) == 0:
             return {'loss': 0, 'policy_loss': 0, 'value_loss': 0, 'num_batches': 0}
 
+        if str(self.args.get('train_backend', 'tensor')).lower() == 'tensor' and self.model.device.type in ('cuda', 'mps'):
+            return self._train_one_epoch_tensor(memory)
+
         loader = DataLoader(
             ReplayDataset(memory),
             batch_size=self.args['batch_size'],
@@ -1547,7 +1550,7 @@ class AlphaZeroParallel:
                 value_loss = F.mse_loss(out_value, value_targets)
                 loss = policy_loss + value_loss
 
-            self.optimizer.zero_grad()
+            self.optimizer.zero_grad(set_to_none=True)
             if self.use_amp and self.scaler.is_enabled():
                 self.scaler.scale(loss).backward()
                 self.scaler.step(self.optimizer)
@@ -1563,6 +1566,68 @@ class AlphaZeroParallel:
             num_batches += 1
 
         # Return average losses
+        return {
+            'loss': total_loss / num_batches if num_batches > 0 else 0,
+            'policy_loss': total_policy_loss / num_batches if num_batches > 0 else 0,
+            'value_loss': total_value_loss / num_batches if num_batches > 0 else 0,
+            'num_batches': num_batches
+        }
+
+    def _prepare_training_tensors(self, memory):
+        states_np, policies_np, values_np = zip(*memory)
+        states = torch.as_tensor(np.stack(states_np), dtype=torch.float32)
+        policies = torch.as_tensor(np.stack(policies_np), dtype=torch.float32)
+        values = torch.as_tensor(np.array(values_np, dtype=np.float32).reshape(-1, 1), dtype=torch.float32)
+
+        if self.model.device.type == 'cuda':
+            states = states.pin_memory()
+            policies = policies.pin_memory()
+            values = values.pin_memory()
+
+        return states, policies, values
+
+    def _train_one_epoch_tensor(self, memory_or_tensors):
+        if isinstance(memory_or_tensors, tuple):
+            states_cpu, policies_cpu, values_cpu = memory_or_tensors
+        else:
+            states_cpu, policies_cpu, values_cpu = self._prepare_training_tensors(memory_or_tensors)
+
+        n = states_cpu.shape[0]
+        batch_size = int(self.args['batch_size'])
+        device = self.model.device
+
+        perm = torch.randperm(n)
+        total_loss = 0.0
+        total_policy_loss = 0.0
+        total_value_loss = 0.0
+        num_batches = 0
+
+        for start in range(0, n, batch_size):
+            idx = perm[start:start + batch_size]
+            state = states_cpu.index_select(0, idx).to(device, non_blocking=True)
+            policy_targets = policies_cpu.index_select(0, idx).to(device, non_blocking=True)
+            value_targets = values_cpu.index_select(0, idx).to(device, non_blocking=True)
+
+            with torch.amp.autocast(device.type, enabled=self.use_amp):
+                out_policy, out_value = self.model(state)
+                policy_loss = F.cross_entropy(out_policy, policy_targets)
+                value_loss = F.mse_loss(out_value, value_targets)
+                loss = policy_loss + value_loss
+
+            self.optimizer.zero_grad(set_to_none=True)
+            if self.use_amp and self.scaler.is_enabled():
+                self.scaler.scale(loss).backward()
+                self.scaler.step(self.optimizer)
+                self.scaler.update()
+            else:
+                loss.backward()
+                self.optimizer.step()
+
+            total_loss += float(loss.detach().item())
+            total_policy_loss += float(policy_loss.detach().item())
+            total_value_loss += float(value_loss.detach().item())
+            num_batches += 1
+
         return {
             'loss': total_loss / num_batches if num_batches > 0 else 0,
             'policy_loss': total_policy_loss / num_batches if num_batches > 0 else 0,
@@ -1706,7 +1771,7 @@ class AlphaZeroParallel:
                 self.writer.add_scalar('selfplay/disc_diff_std', disc_diff_std, iteration)
                 self.writer.add_scalar('selfplay/total_moves', total_moves, iteration)
                 self.writer.add_scalar('system/selfplay_time_sec', selfplay_time, iteration)
-                self.writer.flush()  # Flush to disk immediately
+                # Flush at iteration end to reduce I/O stalls.
 
             # ============ Training Phase ============
             logger.info(f"Training: {self.args['num_epochs']} epochs over {len(self.memory):,} samples")
@@ -1714,10 +1779,14 @@ class AlphaZeroParallel:
             training_start_time = time.time()
             self.model.train()
 
+            prepared = None
+            if str(self.args.get('train_backend', 'tensor')).lower() == 'tensor' and self.model.device.type in ('cuda', 'mps'):
+                prepared = self._prepare_training_tensors(self.memory)
+
             for epoch in trange(self.args['num_epochs'], desc="Training"):
                 epoch_start_time = time.time()
 
-                loss_dict = self.train(self.memory)
+                loss_dict = self._train_one_epoch_tensor(prepared) if prepared is not None else self.train(self.memory)
 
                 epoch_time = time.time() - epoch_start_time
                 samples_per_sec = len(self.memory) / epoch_time if epoch_time > 0 else 0
@@ -1735,7 +1804,8 @@ class AlphaZeroParallel:
                     self.writer.add_scalar('train/loss_policy', loss_dict['policy_loss'], global_step)
                     self.writer.add_scalar('train/loss_value', loss_dict['value_loss'], global_step)
                     self.writer.add_scalar('system/training_samples_per_sec', samples_per_sec, global_step)
-                    self.writer.flush()  # Flush to disk immediately
+                    if (epoch + 1) % int(self.args.get('tensorboard_flush_every', 1)) == 0:
+                        self.writer.flush()
 
             training_time = time.time() - training_start_time
 
@@ -1760,7 +1830,7 @@ class AlphaZeroParallel:
                     self.writer.add_scalar('arena/wins', arena_result['wins'], iteration)
                     self.writer.add_scalar('arena/draws', arena_result['draws'], iteration)
                     self.writer.add_scalar('arena/losses', arena_result['losses'], iteration)
-                    self.writer.flush()
+                    # Flush at iteration end to reduce I/O stalls.
 
             # ============ Checkpoint Saving ============
             model_path = f"model_{iteration}_{self.game}.pt"
@@ -1787,7 +1857,7 @@ class AlphaZeroParallel:
                 self.writer.add_scalar('system/iteration_time_sec', iter_time, iteration)
                 self.writer.add_scalar('system/training_time_sec', training_time, iteration)
                 self.writer.add_scalar('system/memory_buffer_mb', len(self.memory) * 48 / (1024 * 1024), iteration)
-                self.writer.flush()  # Flush to disk immediately
+                self.writer.flush()
 
         logger.info(f"\n{'='*70}")
         logger.info(f"Training completed!")
@@ -1817,6 +1887,8 @@ def _normalize_config_keys(config: Dict[str, Any]) -> Dict[str, Any]:
     config.setdefault('mcts_async', False)
     config.setdefault('mcts_max_batch_size', config.get('num_parallel_games', 1))
     config.setdefault('mcts_backend', 'numba')
+    config.setdefault('train_backend', 'tensor')
+    config.setdefault('tensorboard_flush_every', 1)
     config.setdefault('use_numba_othello', True)
     config.setdefault('arena_games', 0)
     config.setdefault('arena_interval', 1)
@@ -2061,6 +2133,10 @@ def parse_args() -> argparse.Namespace:
                        help='Max batch size for leaf expansions in parallel MCTS')
     parser.add_argument('--mcts-backend', type=str, choices=['python', 'numba'], dest='mcts_backend',
                        help='MCTS implementation backend (python Node objects or numba array-based; othello only)')
+    parser.add_argument('--train-backend', type=str, choices=['dataloader', 'tensor'], dest='train_backend',
+                       help='Training input pipeline backend (dataloader or prebatched tensor)')
+    parser.add_argument('--tensorboard-flush-every', type=int, dest='tensorboard_flush_every',
+                       help='Flush TensorBoard every N epochs (reduces I/O stalls)')
     parser.add_argument('--use-numba-othello', dest='use_numba_othello', action='store_true', default=None,
                        help='Enable numba fast-path for Othello move generation')
     parser.add_argument('--no-numba-othello', dest='use_numba_othello', action='store_false',
@@ -2245,6 +2321,8 @@ def main():
         'mcts_max_batch_size': config.get('mcts_max_batch_size', config.get('num_parallel_games', 1)),
         'mcts_async': config.get('mcts_async', False),
         'mcts_backend': config.get('mcts_backend', 'python'),
+        'train_backend': config.get('train_backend', 'tensor'),
+        'tensorboard_flush_every': config.get('tensorboard_flush_every', 1),
         'arena_games': config.get('arena_games', 0),
         'arena_interval': config.get('arena_interval', 1),
         'arena_win_rate': config.get('arena_win_rate', 0.55),
