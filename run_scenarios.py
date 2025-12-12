@@ -66,6 +66,8 @@ def build_command(row, output_dir, repo_root):
         cmd.append("--use-compile")
     if row.get("mcts_backend"):
         cmd += ["--mcts-backend", str(row["mcts_backend"])]
+    if row.get("numba_threads") not in (None, "", "0", 0):
+        cmd += ["--numba-threads", str(row["numba_threads"])]
     if str(row["mcts_async"]).lower() in ("1", "true", "yes"):
         cmd.append("--mcts-async")
     if row.get("mcts_max_batch_size"):

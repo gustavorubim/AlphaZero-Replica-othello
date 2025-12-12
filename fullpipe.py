@@ -44,13 +44,40 @@ except ImportError:
 
 # Optional numba acceleration for Othello
 try:
-    from numba import njit
+    import numba
+    from numba import njit, prange
     NUMBA_AVAILABLE = True
 except ImportError:
+    numba = None
+    prange = range
     NUMBA_AVAILABLE = False
 
 # Setup logger
 logger = logging.getLogger(__name__)
+
+
+_NUMBA_THREADS_SET: Optional[int] = None
+
+
+def _maybe_set_numba_threads(num_threads: Optional[int]) -> None:
+    global _NUMBA_THREADS_SET
+    if not NUMBA_AVAILABLE or numba is None:
+        return
+    if num_threads is None:
+        return
+    try:
+        n = int(num_threads)
+    except Exception:
+        return
+    if n <= 0:
+        return
+    if _NUMBA_THREADS_SET == n:
+        return
+    try:
+        numba.set_num_threads(n)
+        _NUMBA_THREADS_SET = n
+    except Exception:
+        return
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -287,14 +314,14 @@ if NUMBA_AVAILABLE:
         return 0.0, True
 
 
-    @njit(cache=True)
+    @njit(cache=True, parallel=True)
     def _encode_othello_states_numba(states_i8, out_f32):
         """
         Encode batch of Othello states to (B, 3, 8, 8) float32.
         Channel order: opponent (-1), empty (0), current (+1).
         """
         bsz = states_i8.shape[0]
-        for b in range(bsz):
+        for b in prange(bsz):
             for r in range(8):
                 for c in range(8):
                     v = states_i8[b, r, c]
@@ -303,7 +330,7 @@ if NUMBA_AVAILABLE:
                     out_f32[b, 2, r, c] = 1.0 if v == 1 else 0.0
 
 
-    @njit(cache=True)
+    @njit(cache=True, parallel=True)
     def _mcts_numba_select_leaves(
         node_states,
         expanded,
@@ -327,7 +354,7 @@ if NUMBA_AVAILABLE:
         action_size = edge_P.shape[2]
         leaf_nodes = np.full((num_games,), -1, dtype=np.int16)
 
-        for g in range(num_games):
+        for g in prange(num_games):
             node = 0
 
             # Traverse until an unexpanded node is reached.
@@ -405,7 +432,7 @@ if NUMBA_AVAILABLE:
         return leaf_nodes
 
 
-    @njit(cache=True)
+    @njit(cache=True, parallel=True)
     def _mcts_numba_expand_and_backprop(
         node_states,
         expanded,
@@ -428,7 +455,7 @@ if NUMBA_AVAILABLE:
         lcount = leaf_nodes.shape[0]
         action_size = leaf_policy.shape[1]
 
-        for i in range(lcount):
+        for i in prange(lcount):
             g = leaf_games[i]
             node = leaf_nodes[i]
 
@@ -1238,6 +1265,7 @@ class MCTSNumbaParallel:
         self.args = args
         self.model = model
         self.use_amp = bool(args.get('use_amp', False) and self.model.device.type in ('cuda', 'mps'))
+        _maybe_set_numba_threads(self.args.get("numba_threads"))
 
         self._cpuct = float(self.args['C'])
         self._dirichlet_alpha = float(self.args['dirichlet_alpha'])
@@ -1409,6 +1437,7 @@ class AlphaZeroParallel:
         self.optimizer = optimizer
         self.game = game
         self.args = args
+        _maybe_set_numba_threads(self.args.get("numba_threads"))
         mcts_backend = str(self.args.get("mcts_backend", "python")).lower()
         if mcts_backend == "numba":
             if NUMBA_AVAILABLE and isinstance(game, Othello):
@@ -1889,6 +1918,7 @@ def _normalize_config_keys(config: Dict[str, Any]) -> Dict[str, Any]:
     config.setdefault('mcts_backend', 'numba')
     config.setdefault('train_backend', 'tensor')
     config.setdefault('tensorboard_flush_every', 1)
+    config.setdefault('numba_threads', 0)
     config.setdefault('use_numba_othello', True)
     config.setdefault('arena_games', 0)
     config.setdefault('arena_interval', 1)
@@ -1896,6 +1926,18 @@ def _normalize_config_keys(config: Dict[str, Any]) -> Dict[str, Any]:
     config.setdefault('arch', 'resnet')
     config.setdefault('num_transformer_layers', 4)
     config.setdefault('num_attention_heads', 4)
+
+    num_selfplay_iterations = int(config.get('num_selfplay_iterations', 0) or 0)
+    num_parallel_games = int(config.get('num_parallel_games', 0) or 0)
+    if num_selfplay_iterations > 0 and num_parallel_games > num_selfplay_iterations:
+        config['num_parallel_games'] = num_selfplay_iterations
+
+    mcts_max_batch_size = int(config.get('mcts_max_batch_size', 0) or 0)
+    if mcts_max_batch_size <= 0:
+        config['mcts_max_batch_size'] = int(config.get('num_parallel_games', 1) or 1)
+    elif config.get('num_parallel_games') and mcts_max_batch_size > int(config['num_parallel_games']):
+        config['mcts_max_batch_size'] = int(config['num_parallel_games'])
+
     return config
 
 
@@ -2133,6 +2175,8 @@ def parse_args() -> argparse.Namespace:
                        help='Max batch size for leaf expansions in parallel MCTS')
     parser.add_argument('--mcts-backend', type=str, choices=['python', 'numba'], dest='mcts_backend',
                        help='MCTS implementation backend (python Node objects or numba array-based; othello only)')
+    parser.add_argument('--numba-threads', type=int, dest='numba_threads',
+                       help='Number of threads for Numba (0 = default)')
     parser.add_argument('--train-backend', type=str, choices=['dataloader', 'tensor'], dest='train_backend',
                        help='Training input pipeline backend (dataloader or prebatched tensor)')
     parser.add_argument('--tensorboard-flush-every', type=int, dest='tensorboard_flush_every',
@@ -2323,6 +2367,7 @@ def main():
         'mcts_backend': config.get('mcts_backend', 'python'),
         'train_backend': config.get('train_backend', 'tensor'),
         'tensorboard_flush_every': config.get('tensorboard_flush_every', 1),
+        'numba_threads': config.get('numba_threads', 0),
         'arena_games': config.get('arena_games', 0),
         'arena_interval': config.get('arena_interval', 1),
         'arena_win_rate': config.get('arena_win_rate', 0.55),

@@ -30,6 +30,7 @@ def main():
         "use_amp",
         "use_compile",
         "mcts_backend",
+        "numba_threads",
         "mcts_async",
         "mcts_max_batch_size",
         "arena_games",
@@ -44,9 +45,9 @@ def main():
         "game": "othello",
         "num_iterations": 10,
         "num_selfplay_iterations": 512,
-        # Tuned on RTX 4070 after MCTS CPU optimizations: 384–512 parallel games tends to
-        # maximize self-play moves/sec. Use 256 if you hit CPU/RAM limits.
-        "num_parallel_games": 512,
+        # Tuned on RTX 4070 after MCTS CPU optimizations: 256 parallel games was best
+        # for self-play moves/sec in our sweep (see tune_performance.py output).
+        "num_parallel_games": 256,
         "learning_rate": 0.001,
         "weight_decay": 0.0002,
         "use_amp": True,
@@ -54,6 +55,8 @@ def main():
         "use_compile": False,
         # New, faster backend for Othello: compiled Numba tree search.
         "mcts_backend": "numba",
+        # Use available CPU cores for Numba-parallel sections (tune per machine).
+        "numba_threads": 16,
         # Async batching improves throughput at high parallelism
         "mcts_async": True,
         "arena_games": 0,
@@ -127,7 +130,7 @@ def main():
         "num_attention_heads": 0,
         "num_searches": 120,
         "eval_num_searches": 120,
-        "num_iterations": 105, # Slightly more than base to match 'long' idea if base is 100
+        "num_iterations": 105,
         "num_selfplay_iterations": 768,
         "scenario_id": "res_medium_longtrain_s120",
         "mcts_max_batch_size": base["num_parallel_games"],
