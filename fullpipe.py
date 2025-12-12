@@ -250,6 +250,225 @@ if NUMBA_AVAILABLE:
         return False
 
 
+    @njit(cache=True)
+    def _othello_terminal_value_numba(state):
+        """
+        Return (value, is_terminal) for Othello from +1 (current player) perspective.
+        """
+        rows, cols = state.shape
+        board_full = True
+        for r in range(rows):
+            for c in range(cols):
+                if state[r, c] == 0:
+                    board_full = False
+                    break
+            if not board_full:
+                break
+
+        if not board_full:
+            # If either side has a move, not terminal.
+            if _othello_has_any_move_numba(state, 1) or _othello_has_any_move_numba(state, -1):
+                return 0.0, False
+
+        # Terminal: score by disc count.
+        p = 0
+        o = 0
+        for r in range(rows):
+            for c in range(cols):
+                v = state[r, c]
+                if v == 1:
+                    p += 1
+                elif v == -1:
+                    o += 1
+        if p > o:
+            return 1.0, True
+        if p < o:
+            return -1.0, True
+        return 0.0, True
+
+
+    @njit(cache=True)
+    def _encode_othello_states_numba(states_i8, out_f32):
+        """
+        Encode batch of Othello states to (B, 3, 8, 8) float32.
+        Channel order: opponent (-1), empty (0), current (+1).
+        """
+        bsz = states_i8.shape[0]
+        for b in range(bsz):
+            for r in range(8):
+                for c in range(8):
+                    v = states_i8[b, r, c]
+                    out_f32[b, 0, r, c] = 1.0 if v == -1 else 0.0
+                    out_f32[b, 1, r, c] = 1.0 if v == 0 else 0.0
+                    out_f32[b, 2, r, c] = 1.0 if v == 1 else 0.0
+
+
+    @njit(cache=True)
+    def _mcts_numba_select_leaves(
+        node_states,
+        expanded,
+        node_visits,
+        edge_N,
+        edge_W,
+        edge_P,
+        child,
+        parent_node,
+        parent_action,
+        node_count,
+        cpuct,
+    ):
+        """
+        One MCTS simulation step for all games.
+
+        Returns:
+          leaf_nodes: (G,) int16 node index to expand, or -1 if terminal handled.
+        """
+        num_games = node_states.shape[0]
+        action_size = edge_P.shape[2]
+        leaf_nodes = np.full((num_games,), -1, dtype=np.int16)
+
+        for g in range(num_games):
+            node = 0
+
+            # Traverse until an unexpanded node is reached.
+            while expanded[g, node] != 0:
+                # Select action by PUCT over valid moves.
+                state = node_states[g, node]
+                valid = _othello_valid_moves_numba(state)
+                sqrt_visits = math.sqrt(max(1, node_visits[g, node]))
+                best_action = -1
+                best_ucb = -1e30
+
+                for a in range(action_size):
+                    if valid[a] == 0:
+                        continue
+                    n = edge_N[g, node, a]
+                    if n == 0:
+                        q = 0.5  # 0.5*(1 + 0)
+                    else:
+                        q = 0.5 * (1.0 + (edge_W[g, node, a] / n))
+                    u = cpuct * (sqrt_visits / (n + 1.0)) * edge_P[g, node, a]
+                    ucb = q + u
+                    if ucb > best_ucb:
+                        best_ucb = ucb
+                        best_action = a
+
+                if best_action < 0:
+                    break
+
+                nxt = child[g, node, best_action]
+                if nxt < 0:
+                    nxt = node_count[g]
+                    node_count[g] = nxt + 1
+                    child[g, node, best_action] = nxt
+
+                    # Initialize child node and state.
+                    parent_node[g, nxt] = node
+                    parent_action[g, nxt] = best_action
+                    expanded[g, nxt] = 0
+                    node_visits[g, nxt] = 0
+                    for a in range(action_size):
+                        child[g, nxt, a] = -1
+                        edge_N[g, nxt, a] = 0
+                        edge_W[g, nxt, a] = 0.0
+                        edge_P[g, nxt, a] = 0.0
+
+                    # Copy parent state then apply action as player=+1, then flip perspective.
+                    for r in range(8):
+                        for c in range(8):
+                            node_states[g, nxt, r, c] = node_states[g, node, r, c]
+                    _othello_next_state_numba(node_states[g, nxt], best_action, 1)
+                    for r in range(8):
+                        for c in range(8):
+                            node_states[g, nxt, r, c] = -node_states[g, nxt, r, c]
+
+                node = nxt
+
+            # Leaf reached: either terminal or needs NN expansion.
+            v, is_term = _othello_terminal_value_numba(node_states[g, node])
+            if is_term:
+                # Backpropagate terminal value.
+                cur = node
+                value = v
+                node_visits[g, cur] += 1
+                while parent_node[g, cur] >= 0:
+                    p = parent_node[g, cur]
+                    a = parent_action[g, cur]
+                    value = -value
+                    node_visits[g, p] += 1
+                    edge_N[g, p, a] += 1
+                    edge_W[g, p, a] += value
+                    cur = p
+            else:
+                leaf_nodes[g] = node
+
+        return leaf_nodes
+
+
+    @njit(cache=True)
+    def _mcts_numba_expand_and_backprop(
+        node_states,
+        expanded,
+        node_visits,
+        edge_N,
+        edge_W,
+        edge_P,
+        parent_node,
+        parent_action,
+        leaf_games,
+        leaf_nodes,
+        leaf_policy,
+        leaf_value,
+    ):
+        """
+        Apply NN policy/value to leaf nodes, expand them, and backpropagate.
+        leaf_policy: (L, A) float32 already softmaxed.
+        leaf_value: (L,) float32 in [-1, 1] from leaf perspective.
+        """
+        lcount = leaf_nodes.shape[0]
+        action_size = leaf_policy.shape[1]
+
+        for i in range(lcount):
+            g = leaf_games[i]
+            node = leaf_nodes[i]
+
+            # Normalize policy over valid moves at this node and store priors.
+            valid = _othello_valid_moves_numba(node_states[g, node])
+            s = 0.0
+            for a in range(action_size):
+                p = leaf_policy[i, a] if valid[a] != 0 else 0.0
+                edge_P[g, node, a] = p
+                s += p
+            if s > 0:
+                inv = 1.0 / s
+                for a in range(action_size):
+                    edge_P[g, node, a] *= inv
+            else:
+                # Fallback uniform over valid.
+                vs = 0
+                for a in range(action_size):
+                    vs += 1 if valid[a] != 0 else 0
+                if vs > 0:
+                    inv = 1.0 / vs
+                    for a in range(action_size):
+                        edge_P[g, node, a] = inv if valid[a] != 0 else 0.0
+
+            expanded[g, node] = 1
+
+            # Backprop from leaf.
+            cur = node
+            value = leaf_value[i]
+            node_visits[g, cur] += 1
+            while parent_node[g, cur] >= 0:
+                p = parent_node[g, cur]
+                a = parent_action[g, cur]
+                value = -value
+                node_visits[g, p] += 1
+                edge_N[g, p, a] += 1
+                edge_W[g, p, a] += value
+                cur = p
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # GAME IMPLEMENTATIONS
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1007,6 +1226,174 @@ class MCTSParallel:
                 _expand_pending(pending)
 
 
+class MCTSNumbaParallel:
+    """
+    Othello-only MCTS backend that avoids Python Node objects by keeping the tree
+    in fixed-size numpy arrays and running the inner loop in Numba.
+    """
+    def __init__(self, game, args, model):
+        if not (NUMBA_AVAILABLE and isinstance(game, Othello)):
+            raise RuntimeError("MCTSNumbaParallel requires NUMBA and Othello.")
+        self.game = game
+        self.args = args
+        self.model = model
+        self.use_amp = bool(args.get('use_amp', False) and self.model.device.type in ('cuda', 'mps'))
+
+        self._cpuct = float(self.args['C'])
+        self._dirichlet_alpha = float(self.args['dirichlet_alpha'])
+        self._dirichlet_epsilon = float(self.args['dirichlet_epsilon'])
+
+        self._max_nodes = None
+        self._buf = {}
+
+    def _ensure_buffers(self, num_games: int, num_searches: int, action_size: int):
+        max_nodes = int(num_searches) + 1
+        if self._max_nodes == max_nodes and self._buf.get("num_games") == num_games:
+            return
+        self._max_nodes = max_nodes
+        self._buf["num_games"] = num_games
+
+        self._buf["node_states"] = np.zeros((num_games, max_nodes, 8, 8), dtype=np.int8)
+        self._buf["expanded"] = np.zeros((num_games, max_nodes), dtype=np.uint8)
+        self._buf["node_visits"] = np.zeros((num_games, max_nodes), dtype=np.int32)
+
+        self._buf["edge_N"] = np.zeros((num_games, max_nodes, action_size), dtype=np.int32)
+        self._buf["edge_W"] = np.zeros((num_games, max_nodes, action_size), dtype=np.float32)
+        self._buf["edge_P"] = np.zeros((num_games, max_nodes, action_size), dtype=np.float32)
+        self._buf["child"] = np.full((num_games, max_nodes, action_size), -1, dtype=np.int16)
+
+        self._buf["parent_node"] = np.full((num_games, max_nodes), -1, dtype=np.int16)
+        self._buf["parent_action"] = np.full((num_games, max_nodes), -1, dtype=np.int16)
+        self._buf["node_count"] = np.ones((num_games,), dtype=np.int16)
+
+        self._buf["encoded_all"] = np.empty((num_games, 3, 8, 8), dtype=np.float32)
+
+    @torch.inference_mode()
+    def search_probs(self, states: np.ndarray) -> np.ndarray:
+        """
+        Run MCTS and return root action probabilities for each state.
+
+        Args:
+            states: (B, 8, 8) int8 in +1-to-play perspective.
+        Returns:
+            probs: (B, action_size) float32
+        """
+        num_games = int(states.shape[0])
+        num_searches = int(self.args['num_searches'])
+        action_size = int(self.game.action_size)
+        self._ensure_buffers(num_games, num_searches, action_size)
+
+        node_states = self._buf["node_states"]
+        expanded = self._buf["expanded"]
+        node_visits = self._buf["node_visits"]
+        edge_N = self._buf["edge_N"]
+        edge_W = self._buf["edge_W"]
+        edge_P = self._buf["edge_P"]
+        child = self._buf["child"]
+        parent_node = self._buf["parent_node"]
+        parent_action = self._buf["parent_action"]
+        node_count = self._buf["node_count"]
+        encoded_all = self._buf["encoded_all"]
+
+        # Reset per-search buffers.
+        expanded.fill(0)
+        node_visits.fill(0)
+        edge_N.fill(0)
+        edge_W.fill(0)
+        edge_P.fill(0)
+        child.fill(-1)
+        parent_node.fill(-1)
+        parent_action.fill(-1)
+        node_count.fill(1)
+
+        # Initialize roots.
+        node_states[:, 0, :, :] = states
+        node_visits[:, 0] = 1
+        expanded[:, 0] = 1
+
+        # Root NN eval (batched).
+        _encode_othello_states_numba(states, encoded_all)
+        state_tensor = torch.from_numpy(encoded_all).to(self.model.device)
+        with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
+            policy_logits, _ = self.model(state_tensor)
+        policy_probs = torch.softmax(policy_logits, dim=1)
+
+        # Dirichlet noise at root (optional).
+        if self._dirichlet_epsilon > 0:
+            try:
+                concentration = torch.full(
+                    (action_size,),
+                    self._dirichlet_alpha,
+                    device=self.model.device,
+                    dtype=policy_probs.dtype,
+                )
+                noise = torch.distributions.Dirichlet(concentration).sample((policy_probs.size(0),))
+                policy_probs = (1 - self._dirichlet_epsilon) * policy_probs + self._dirichlet_epsilon * noise
+            except Exception:
+                pass
+
+        root_policy = policy_probs.to(device="cpu", dtype=torch.float32).numpy()
+        # Store root priors normalized over valid moves.
+        for g in range(num_games):
+            valid = self.game.get_valid_moves(states[g])
+            p = normalize_policy(root_policy[g], valid)
+            edge_P[g, 0, :] = p
+
+        # Simulations.
+        for _ in range(num_searches):
+            leaf_nodes = _mcts_numba_select_leaves(
+                node_states,
+                expanded,
+                node_visits,
+                edge_N,
+                edge_W,
+                edge_P,
+                child,
+                parent_node,
+                parent_action,
+                node_count,
+                self._cpuct,
+            )
+
+            # Collect non-terminal leaves.
+            leaf_games = np.flatnonzero(leaf_nodes >= 0).astype(np.int16)
+            if leaf_games.size == 0:
+                continue
+            leaf_node_idx = leaf_nodes[leaf_games].astype(np.int16)
+            # Encode leaf states for NN.
+            leaf_states = node_states[leaf_games, leaf_node_idx, :, :]
+            encoded = np.empty((leaf_states.shape[0], 3, 8, 8), dtype=np.float32)
+            _encode_othello_states_numba(leaf_states, encoded)
+
+            batch_tensor = torch.from_numpy(encoded).to(self.model.device)
+            with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
+                policy_logits, value_out = self.model(batch_tensor)
+            policy_probs = torch.softmax(policy_logits, dim=1).to(device="cpu", dtype=torch.float32).numpy()
+            values = value_out.to(device="cpu", dtype=torch.float32).view(-1).numpy()
+
+            _mcts_numba_expand_and_backprop(
+                node_states,
+                expanded,
+                node_visits,
+                edge_N,
+                edge_W,
+                edge_P,
+                parent_node,
+                parent_action,
+                leaf_games,
+                leaf_node_idx,
+                policy_probs.astype(np.float32, copy=False),
+                values.astype(np.float32, copy=False),
+            )
+
+        # Build action probs from root visit counts.
+        probs = edge_N[:, 0, :].astype(np.float32)
+        row_sums = probs.sum(axis=1, keepdims=True)
+        row_sums[row_sums == 0] = 1.0
+        probs /= row_sums
+        return probs
+
+
 class SPG:
     """Container for single self-play game state in parallel simulations."""
     def __init__(self, game):
@@ -1022,7 +1409,16 @@ class AlphaZeroParallel:
         self.optimizer = optimizer
         self.game = game
         self.args = args
-        self.mcts = MCTSParallel(game, args, model)
+        mcts_backend = str(self.args.get("mcts_backend", "python")).lower()
+        if mcts_backend == "numba":
+            if NUMBA_AVAILABLE and isinstance(game, Othello):
+                self.mcts = MCTSNumbaParallel(game, args, model)
+                logger.info("MCTS backend: numba (array-based)")
+            else:
+                logger.warning("Requested mcts_backend=numba but unavailable; falling back to python backend.")
+                self.mcts = MCTSParallel(game, args, model)
+        else:
+            self.mcts = MCTSParallel(game, args, model)
         self.writer = writer  # TensorBoard SummaryWriter
         self.use_amp = bool(self.args.get('use_amp', False) and self.model.device.type in ('cuda', 'mps'))
         self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp and self.model.device.type == 'cuda')
@@ -1045,25 +1441,32 @@ class AlphaZeroParallel:
         while len(spGames) > 0:
             states = np.stack([spg.state for spg in spGames])
             neutral_states = self.game.change_perspective(states, player)
-            
-            self.mcts.search(neutral_states, spGames)
+            if hasattr(self.mcts, "search_probs"):
+                action_probs_batch = self.mcts.search_probs(neutral_states)
+            else:
+                action_probs_batch = None
+                self.mcts.search(neutral_states, spGames)
             
             for i in range(len(spGames))[::-1]:
                 spg = spGames[i]
-                
-                action_probs = np.zeros(self.game.action_size)
-                for child in spg.root.children:
-                    action_probs[child.action_taken] = child.visit_count
-                action_probs /= np.sum(action_probs)
+                if action_probs_batch is not None:
+                    action_probs = action_probs_batch[i]
+                    neutral_state = neutral_states[i]
+                else:
+                    action_probs = np.zeros(self.game.action_size)
+                    for child in spg.root.children:
+                        action_probs[child.action_taken] = child.visit_count
+                    action_probs /= np.sum(action_probs)
+                    neutral_state = spg.root.state
 
                 # Track exploration stats
                 entropy = -np.sum(action_probs * np.log(action_probs + 1e-12))
                 policy_entropies.append(entropy)
 
-                spg.memory.append((spg.root.state, action_probs, player))
+                spg.memory.append((neutral_state, action_probs, player))
 
                 temperature_action_probs = action_probs ** (1 / self.args['temperature'])
-                valid_moves = self.game.get_valid_moves(spg.root.state)
+                valid_moves = self.game.get_valid_moves(neutral_state)
                 temperature_action_probs = normalize_policy(temperature_action_probs, valid_moves)
                 valid_move_counts.append(np.sum(valid_moves))
 
@@ -1413,6 +1816,7 @@ def _normalize_config_keys(config: Dict[str, Any]) -> Dict[str, Any]:
     config.setdefault('data_loader_workers', 0)
     config.setdefault('mcts_async', False)
     config.setdefault('mcts_max_batch_size', config.get('num_parallel_games', 1))
+    config.setdefault('mcts_backend', 'numba')
     config.setdefault('use_numba_othello', True)
     config.setdefault('arena_games', 0)
     config.setdefault('arena_interval', 1)
@@ -1655,6 +2059,8 @@ def parse_args() -> argparse.Namespace:
                        help='Disable async-ready batching inside parallel MCTS')
     parser.add_argument('--mcts-max-batch-size', type=int, dest='mcts_max_batch_size',
                        help='Max batch size for leaf expansions in parallel MCTS')
+    parser.add_argument('--mcts-backend', type=str, choices=['python', 'numba'], dest='mcts_backend',
+                       help='MCTS implementation backend (python Node objects or numba array-based; othello only)')
     parser.add_argument('--use-numba-othello', dest='use_numba_othello', action='store_true', default=None,
                        help='Enable numba fast-path for Othello move generation')
     parser.add_argument('--no-numba-othello', dest='use_numba_othello', action='store_false',
@@ -1838,6 +2244,7 @@ def main():
         'pin_memory': config.get('pin_memory', True),
         'mcts_max_batch_size': config.get('mcts_max_batch_size', config.get('num_parallel_games', 1)),
         'mcts_async': config.get('mcts_async', False),
+        'mcts_backend': config.get('mcts_backend', 'python'),
         'arena_games': config.get('arena_games', 0),
         'arena_interval': config.get('arena_interval', 1),
         'arena_win_rate': config.get('arena_win_rate', 0.55),

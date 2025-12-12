@@ -64,6 +64,8 @@ def build_command(row, output_dir, repo_root):
         cmd.append("--use-amp")
     if str(row["use_compile"]).lower() in ("1", "true", "yes"):
         cmd.append("--use-compile")
+    if row.get("mcts_backend"):
+        cmd += ["--mcts-backend", str(row["mcts_backend"])]
     if str(row["mcts_async"]).lower() in ("1", "true", "yes"):
         cmd.append("--mcts-async")
     if row.get("mcts_max_batch_size"):

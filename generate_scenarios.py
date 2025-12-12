@@ -29,6 +29,7 @@ def main():
         "weight_decay",
         "use_amp",
         "use_compile",
+        "mcts_backend",
         "mcts_async",
         "mcts_max_batch_size",
         "arena_games",
@@ -51,6 +52,8 @@ def main():
         "use_amp": True,
         # torch.compile requires a working Triton install; keep off by default on Windows.
         "use_compile": False,
+        # New, faster backend for Othello: compiled Numba tree search.
+        "mcts_backend": "numba",
         # Async batching improves throughput at high parallelism
         "mcts_async": True,
         "arena_games": 0,
