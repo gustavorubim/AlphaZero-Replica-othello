@@ -3,3 +3,16 @@ GEMINI.md
 gem_plan.md
 claude_plan.md
 *.pt
+
+# Python / Numba
+__pycache__/
+*.py[cod]
+*.nbc
+*.nbi
+
+# Profiling artifacts
+*.pstats
+
+# Experiment outputs
+outputs/
+runs/

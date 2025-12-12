@@ -43,12 +43,16 @@ def main():
         "game": "othello",
         "num_iterations": 100,
         "num_selfplay_iterations": 512,
-        "num_parallel_games": 512, # Massive batching for RTX 4070
+        # Tuned on RTX 4070 after MCTS CPU optimizations: 384–512 parallel games tends to
+        # maximize self-play moves/sec. Use 256 if you hit CPU/RAM limits.
+        "num_parallel_games": 512,
         "learning_rate": 0.001,
         "weight_decay": 0.0002,
         "use_amp": True,
-        "use_compile": False, # Try to compile model to reduce overhead
-        "mcts_async": False,
+        # torch.compile requires a working Triton install; keep off by default on Windows.
+        "use_compile": False,
+        # Async batching improves throughput at high parallelism
+        "mcts_async": True,
         "arena_games": 0,
         "memory_size": 200000,
         "data_loader_workers": 1,
@@ -58,8 +62,10 @@ def main():
 
     arch_configs = [
         # ResNets
+        # Training batch size tuned on RTX 4070: 512 is best for ResNet-medium
         {"name": "res_small", "arch": "resnet", "num_res_blocks": 6, "num_hidden_channels": 96, "batch_size": 512},
-        {"name": "res_medium", "arch": "resnet", "num_res_blocks": 10, "num_hidden_channels": 160, "batch_size": 384},
+        {"name": "res_medium", "arch": "resnet", "num_res_blocks": 10, "num_hidden_channels": 160, "batch_size": 512},
+        # Keep smaller batch for largest net to reduce OOM risk
         {"name": "res_large", "arch": "resnet", "num_res_blocks": 12, "num_hidden_channels": 192, "batch_size": 320},
         # Transformers
         {"name": "tr_small", "arch": "transformer", "num_transformer_layers": 4, "num_attention_heads": 4, "num_hidden_channels": 128, "batch_size": 512},
@@ -87,39 +93,7 @@ def main():
             cfg.pop("name", None)
             rows.append(cfg)
 
-    # Async variant: medium ResNet, medium search, higher parallel
-    async_cfg = base.copy()
-    async_cfg.update({
-        "arch": "resnet",
-        "num_res_blocks": 10,
-        "num_hidden_channels": 160,
-        "batch_size": 384,
-        "num_searches": 128,
-        "eval_num_searches": 128,
-        "num_parallel_games": 96,
-        "mcts_async": True,
-        "mcts_max_batch_size": 96,
-        "scenario_id": "res_medium_async_s128",
-    })
-    rows.append(async_cfg)
-
-    # Async variant: medium Transformer
-    async_tr_cfg = base.copy()
-    async_tr_cfg.update({
-        "arch": "transformer",
-        "num_transformer_layers": 6,
-        "num_attention_heads": 4,
-        "num_hidden_channels": 192,
-        "batch_size": 384,
-        "num_searches": 128,
-        "eval_num_searches": 128,
-        "num_parallel_games": 96,
-        "mcts_async": True,
-        "mcts_max_batch_size": 96,
-        "scenario_id": "tr_medium_async_s128",
-        "num_res_blocks": 0,
-    })
-    rows.append(async_tr_cfg)
+    # Base already uses async + max batching; no separate async-only variants needed.
 
     # Longer training variant: medium Transformer with more iterations/self-play
     long_cfg = base.copy()

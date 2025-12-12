@@ -3,7 +3,6 @@
 # ═══════════════════════════════════════════════════════════════════════════════
 
 import copy
-import copy
 import os
 import warnings
 
@@ -153,7 +152,7 @@ if NUMBA_AVAILABLE:
         (1, -1),  (1, 0),  (1, 1),
     )
 
-    @njit
+    @njit(cache=True)
     def _othello_valid_moves_numba(state):
         """
         Numba-accelerated valid move computation for an 8x8 Othello board.
@@ -182,12 +181,10 @@ if NUMBA_AVAILABLE:
 
         if np.sum(valid[:pass_action]) == 0:
             valid[pass_action] = 1
-        if np.sum(valid[:pass_action]) == 0:
-            valid[pass_action] = 1
         return valid
 
 
-    @njit
+    @njit(cache=True)
     def _othello_next_state_numba(state, action, player):
         """
         Numba-accelerated get_next_state for Othello.
@@ -227,6 +224,32 @@ if NUMBA_AVAILABLE:
         return state
 
 
+    @njit(cache=True)
+    def _othello_has_any_move_numba(state, player):
+        """
+        Numba-accelerated check for whether `player` has any legal (non-pass) move.
+
+        Works on states encoded with pieces in {-1, 0, 1}.
+        """
+        rows, cols = state.shape
+
+        for row in range(rows):
+            for col in range(cols):
+                if state[row, col] != 0:
+                    continue
+                for dr, dc in _OTHELLO_DIRECTIONS:
+                    r = row + dr
+                    c = col + dc
+                    seen_opponent = False
+                    while 0 <= r < rows and 0 <= c < cols and state[r, c] == -player:
+                        seen_opponent = True
+                        r += dr
+                        c += dc
+                    if seen_opponent and 0 <= r < rows and 0 <= c < cols and state[r, c] == player:
+                        return True
+        return False
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # GAME IMPLEMENTATIONS
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -241,7 +264,7 @@ class TicTacToe:
         return "TicTacToe"
         
     def get_initial_state(self):
-        return np.zeros((self.row_count, self.column_count))
+        return np.zeros((self.row_count, self.column_count), dtype=np.int8)
     
     def get_next_state(self, state, action, player):
         row = action // self.column_count
@@ -305,7 +328,7 @@ class ConnectFour:
         return "ConnectFour"
         
     def get_initial_state(self):
-        return np.zeros((self.row_count, self.column_count))
+        return np.zeros((self.row_count, self.column_count), dtype=np.int8)
     
     def get_next_state(self, state, action, player):
         row = np.max(np.where(state[:, action] == 0))
@@ -388,7 +411,7 @@ class Othello:
         return "Othello"
         
     def get_initial_state(self):
-        state = np.zeros((self.row_count, self.column_count))
+        state = np.zeros((self.row_count, self.column_count), dtype=np.int8)
         mid = self.row_count // 2
         state[mid - 1, mid - 1] = -1
         state[mid, mid] = -1
@@ -417,9 +440,9 @@ class Othello:
     
     def get_next_state(self, state, action, player):
         if self.use_numba:
-            # Cast to int8 for numba logic just to be safe, though likely already correct type
-            # And modify properly. Numba func mutates in place.
-            return _othello_next_state_numba(state.astype(np.int8, copy=False), action, player)
+            # Numba func mutates in place; keep state as int8 to avoid per-call copies.
+            state_i8 = state if state.dtype == np.int8 else state.astype(np.int8, copy=False)
+            return _othello_next_state_numba(state_i8, action, player)
 
         if action == self.pass_action:
             return state
@@ -436,7 +459,8 @@ class Othello:
     def get_valid_moves(self, state):
         if self.use_numba:
             # Numba path expects player=1 perspective
-            return _othello_valid_moves_numba(state.astype(np.int8, copy=False))
+            state_i8 = state if state.dtype == np.int8 else state.astype(np.int8, copy=False)
+            return _othello_valid_moves_numba(state_i8)
 
         valid = np.zeros(self.action_size, dtype=np.uint8)
         for row in range(self.row_count):
@@ -451,6 +475,10 @@ class Othello:
         return valid
     
     def _has_any_move(self, state, player):
+        if self.use_numba:
+            state_i8 = state if state.dtype == np.int8 else state.astype(np.int8, copy=False)
+            return bool(_othello_has_any_move_numba(state_i8, player))
+
         perspective_state = self.change_perspective(state, player)
         valid = self.get_valid_moves(perspective_state)
         return np.sum(valid[:self.pass_action]) > 0
@@ -641,6 +669,17 @@ class ResBlock(nn.Module):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 class Node:
+    __slots__ = (
+        "game",
+        "args",
+        "state",
+        "parent",
+        "action_taken",
+        "prior",
+        "children",
+        "visit_count",
+        "value_sum",
+    )
     def __init__(self, game, args, state, parent=None, action_taken=None, prior=0, visit_count=0):
         self.game = game
         self.args = args
@@ -692,7 +731,8 @@ class Node:
             if prob > 0:
                 child_state = self.state.copy()
                 child_state = self.game.get_next_state(child_state, action, 1)
-                child_state = self.game.change_perspective(child_state, player=-1)
+                # In-place perspective flip (child_state is already a fresh copy).
+                child_state *= -1
 
                 child = Node(self.game, self.args, child_state, self, action, prob)
                 self.children.append(child)
@@ -716,7 +756,7 @@ class MCTS:
         self.model = model
         self.use_amp = bool(args.get('use_amp', False) and self.model.device.type in ('cuda', 'mps'))
         
-    @torch.no_grad()
+    @torch.inference_mode()
     def search(self, state):
         root = Node(self.game, self.args, state, visit_count=1)
         
@@ -881,7 +921,7 @@ class MCTSParallel:
         self._dirichlet_alpha = float(self.args['dirichlet_alpha'])
         self._dirichlet_epsilon = float(self.args['dirichlet_epsilon'])
         
-    @torch.no_grad()
+    @torch.inference_mode()
     def search(self, states, spGames):
         encoded_states = self.game.get_encoded_state(states)
         state_tensor = torch.from_numpy(encoded_states).to(self.model.device)
