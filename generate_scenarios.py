@@ -43,8 +43,8 @@ def main():
 
     base = {
         "game": "othello",
-        "num_iterations": 10,
-        "num_selfplay_iterations": 512,
+        "num_iterations": 50,
+        "num_selfplay_iterations": 1024,
         # Tuned on RTX 4070 after MCTS CPU optimizations: 256 parallel games was best
         # for self-play moves/sec in our sweep (see tune_performance.py output).
         "num_parallel_games": 256,
@@ -56,11 +56,11 @@ def main():
         # New, faster backend for Othello: compiled Numba tree search.
         "mcts_backend": "numba",
         # Use available CPU cores for Numba-parallel sections (tune per machine).
-        "numba_threads": 16,
+        "numba_threads": 24,
         # Async batching improves throughput at high parallelism
         "mcts_async": True,
         "arena_games": 0,
-        "memory_size": 100000,
+        "memory_size": 200000,
         "data_loader_workers": 1,
         "eval_temperature": 0.1,
         "eval_c_puct": 2.5,
@@ -80,7 +80,8 @@ def main():
     ]
 
     # Core search budgets to sweep (small, medium, high)
-    search_budgets = [16, 64, 256]
+    # search_budgets = [16, 64, 256]
+    search_budgets = [16, 64]
 
     rows = []
     # Primary sweep: arch x search
@@ -149,3 +150,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
