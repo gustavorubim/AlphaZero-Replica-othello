@@ -26,6 +26,8 @@ from fullpipe import (
     ConvNet,
     TransformerNet,
     MCTS,
+    MCTSNumbaParallel,
+    NUMBA_AVAILABLE,
 )
 
 
@@ -171,23 +173,32 @@ class Agent:
 
 
 class MCTSAgent(Agent):
-    def __init__(self, game, model_entry: ModelEntry, model, device):
+    def __init__(self, game, model_entry: ModelEntry, model, device, mcts_backend: str = "auto", numba_threads: int = 0, use_amp: bool = False):
         eval_args = {
             "C": model_entry.eval_c_puct,
             "num_searches": model_entry.eval_num_searches,
             "dirichlet_epsilon": 0.0,
             "dirichlet_alpha": 0.3,
             "temperature": model_entry.eval_temperature,
-            "use_amp": False,
+            "use_amp": bool(use_amp),
+            "mcts_backend": str(mcts_backend).lower(),
+            "numba_threads": int(numba_threads),
         }
-        self.mcts = MCTS(game, eval_args, model)
+        backend = str(eval_args.get("mcts_backend", "python")).lower()
+        if backend in ("auto", "numba") and NUMBA_AVAILABLE and isinstance(game, Othello):
+            self.mcts = MCTSNumbaParallel(game, eval_args, model)
+        else:
+            self.mcts = MCTS(game, eval_args, model)
         self.game = game
         self.device = device
         self.model = model
 
     def select_action(self, state, player):
         neutral_state = self.game.change_perspective(state, player)
-        action_probs = self.mcts.search(neutral_state)
+        if hasattr(self.mcts, "search_probs"):
+            action_probs = self.mcts.search_probs(neutral_state[np.newaxis, :, :].astype(np.int8, copy=False))[0]
+        else:
+            action_probs = self.mcts.search(neutral_state)
         entropy = -np.sum(action_probs * np.log(action_probs + 1e-12))
         action = int(np.argmax(action_probs))
         return action, action_probs, entropy
@@ -496,7 +507,15 @@ def run_tournament(entries: List[ModelEntry], args) -> Tuple[List[Dict[str, str]
             elif e.arch == "baseline_minimax":
                 agents[e.scenario_id] = MinimaxAgent(game, depth=2) # Depth 2 is fast enough for baseline
         else:
-            agents[e.scenario_id] = MCTSAgent(game, e, models[e.scenario_id], device)
+            agents[e.scenario_id] = MCTSAgent(
+                game,
+                e,
+                models[e.scenario_id],
+                device,
+                mcts_backend=args.mcts_backend,
+                numba_threads=args.numba_threads,
+                use_amp=args.use_amp,
+            )
 
     elo: Dict[str, float] = {e.scenario_id: args.elo_start for e in entries}
     results: List[Dict[str, str]] = []
@@ -602,6 +621,9 @@ def parse_args():
     parser.add_argument("--elo-start", type=float, default=1000.0, help="Initial Elo for all models")
     parser.add_argument("--elo-k", type=float, default=32.0, help="Elo K-factor")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"], help="Device for eval")
+    parser.add_argument("--mcts-backend", type=str, default="auto", choices=["auto", "python", "numba"], help="MCTS backend for eval")
+    parser.add_argument("--numba-threads", type=int, default=0, help="Numba thread count (0=default)")
+    parser.add_argument("--use-amp", action="store_true", help="Enable autocast AMP for eval on cuda/mps")
     parser.add_argument("--include-baselines", action="store_true", help="Include built-in baseline agents")
     parser.add_argument("--search-presets", type=str, help="Comma-separated eval_num_searches presets to clone scenarios")
     return parser.parse_args()
