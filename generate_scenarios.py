@@ -43,7 +43,7 @@ def main():
 
     base = {
         "game": "othello",
-        "num_iterations": 50,
+        "num_iterations": 100,
         "num_selfplay_iterations": 1024,
         # Tuned on RTX 4070 after MCTS CPU optimizations: 256 parallel games was best
         # for self-play moves/sec in our sweep (see tune_performance.py output).
@@ -81,7 +81,7 @@ def main():
 
     # Core search budgets to sweep (small, medium, high)
     # search_budgets = [16, 64, 256]
-    search_budgets = [16, 64]
+    search_budgets = [2, 16, 128]
 
     rows = []
     # Primary sweep: arch x search
@@ -146,6 +146,17 @@ def main():
             writer.writerow(row)
 
     print(f"Wrote {len(rows)} scenarios to {output_path}")
+
+    #reoder the csv by the search budged and resave the csv
+    with output_path.open("r", newline="") as f:
+        reader = csv.DictReader(f)
+        sorted_rows = sorted(reader, key=lambda x: (int(x["num_searches"]), x["scenario_id"]))
+
+    with output_path.open("w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for row in sorted_rows:
+            writer.writerow(row)
 
 
 if __name__ == "__main__":

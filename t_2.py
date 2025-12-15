@@ -376,7 +376,16 @@ def play_game(game, agent_a: Agent, agent_b: Agent, name_a: str, name_b: str, an
         time.sleep(0.5)
 
     while True:
+        canonical_state = game.change_perspective(state, player) if hasattr(game, "change_perspective") else state
+        valid = game.get_valid_moves(canonical_state)
         action = agent_a.select_action(state, player) if player == 1 else agent_b.select_action(state, player)
+        if int(valid[action]) == 0:
+            msg = f"[warn] Illegal move {action} by {(name_a if player == 1 else name_b)} (player={player}); sampling a legal move instead."
+            print(msg)
+            if history is not None:
+                history.append(msg)
+            legal_actions = np.nonzero(valid)[0]
+            action = int(np.random.choice(legal_actions)) if legal_actions.size else int(getattr(game, "pass_action", 0))
         state = game.get_next_state(state, action, player)
         move_count += 1
         
@@ -595,7 +604,15 @@ def main():
     parser.add_argument("--mcts-backend", type=str, default="numba", choices=["auto", "python", "numba"], help="MCTS backend for eval")
     parser.add_argument("--numba-threads", type=int, default=24, help="Numba thread count (0=default)")
     parser.add_argument("--use-amp", action="store_true", help="Enable autocast AMP for eval on cuda/mps")
+    parser.add_argument("--seed", type=int, default=0, help="RNG seed (0 = no seeding)")
     args = parser.parse_args()
+
+    if args.seed:
+        random.seed(args.seed)
+        np.random.seed(args.seed)
+        torch.manual_seed(args.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(args.seed)
 
     entries = load_scenarios(args.csv, args.outputs_dir)
     if args.include_baselines:
