@@ -79,6 +79,14 @@ def build_command(row, output_dir, repo_root):
             "--arena-games",
             str(row["arena_games"]),
         ]
+    if row.get("early_stop_metric"):
+        cmd += ["--early-stop-metric", str(row["early_stop_metric"])]
+    if row.get("early_stop_patience") not in (None, "", "0", 0):
+        cmd += ["--early-stop-patience", str(row["early_stop_patience"])]
+    if row.get("early_stop_min_delta") not in (None, ""):
+        cmd += ["--early-stop-min-delta", str(row["early_stop_min_delta"])]
+    if row.get("early_stop_after") not in (None, "", "0", 0):
+        cmd += ["--early-stop-after", str(row["early_stop_after"])]
 
     return cmd
 

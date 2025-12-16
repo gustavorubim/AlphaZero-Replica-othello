@@ -1749,6 +1749,20 @@ class AlphaZeroParallel:
         """
         global_step = start_iteration * self.args['num_epochs']
 
+        # Early stopping (optional). Note: for AlphaZero-style RL, arena-based stopping is preferred.
+        early_stop_patience = int(self.args.get('early_stop_patience', 0) or 0)
+        early_stop_metric = str(self.args.get('early_stop_metric', 'none') or 'none').lower()
+        early_stop_min_delta = float(self.args.get('early_stop_min_delta', 0.0) or 0.0)
+        early_stop_after = int(self.args.get('early_stop_after', 0) or 0)
+
+        early_stop_enabled = early_stop_patience > 0 and early_stop_metric not in ('none', '')
+        if early_stop_enabled and early_stop_metric.startswith('arena') and int(self.args.get('arena_games', 0) or 0) <= 0:
+            logger.warning("Early stopping based on arena requested but arena_games=0; disabling early stopping.")
+            early_stop_enabled = False
+
+        best_metric = None
+        no_improve_iters = 0
+
         for iteration in range(start_iteration, self.args['num_iterations']):
             iter_start_time = time.time()
 
@@ -1825,6 +1839,7 @@ class AlphaZeroParallel:
             if str(self.args.get('train_backend', 'tensor')).lower() == 'tensor' and self.model.device.type in ('cuda', 'mps'):
                 prepared = self._prepare_training_tensors(self.memory)
 
+            loss_dict = {'loss': float('nan'), 'policy_loss': float('nan'), 'value_loss': float('nan'), 'num_batches': 0}
             for epoch in trange(self.args['num_epochs'], desc="Training"):
                 epoch_start_time = time.time()
 
@@ -1901,6 +1916,51 @@ class AlphaZeroParallel:
                 self.writer.add_scalar('system/memory_buffer_mb', len(self.memory) * 48 / (1024 * 1024), iteration)
                 self.writer.flush()
 
+            # ============ Early Stopping (optional) ============
+            if early_stop_enabled and (iteration + 1) >= early_stop_after:
+                if early_stop_metric == 'arena_rejects':
+                    if arena_result is not None:
+                        accepted = bool(arena_result.get('win_rate', 0.0) >= self.args.get('arena_win_rate', 0.55))
+                        no_improve_iters = 0 if accepted else (no_improve_iters + 1)
+                        logger.info(f"Early-stop (arena_rejects): {no_improve_iters}/{early_stop_patience} consecutive rejections")
+                        if no_improve_iters >= early_stop_patience:
+                            logger.info("Early stopping triggered (arena_rejects).")
+                            break
+                else:
+                    current = None
+                    if early_stop_metric == 'train_loss':
+                        current = float(loss_dict.get('loss', float('nan')))
+                    elif early_stop_metric == 'policy_loss':
+                        current = float(loss_dict.get('policy_loss', float('nan')))
+                    elif early_stop_metric == 'value_loss':
+                        current = float(loss_dict.get('value_loss', float('nan')))
+                    elif early_stop_metric == 'arena_win_rate':
+                        current = None if arena_result is None else float(arena_result.get('win_rate', float('nan')))
+
+                    if current is None or not math.isfinite(current):
+                        logger.warning(f"Early-stop metric '{early_stop_metric}' unavailable this iteration; skipping check.")
+                    else:
+                        higher_is_better = early_stop_metric == 'arena_win_rate'
+                        if best_metric is None:
+                            best_metric = current
+                            no_improve_iters = 0
+                        else:
+                            delta = (current - best_metric) if higher_is_better else (best_metric - current)
+                            improved = delta > early_stop_min_delta
+                            if improved:
+                                best_metric = current
+                                no_improve_iters = 0
+                            else:
+                                no_improve_iters += 1
+
+                        logger.info(
+                            f"Early-stop ({early_stop_metric}): current={current:.6f}, best={best_metric:.6f}, "
+                            f"no_improve={no_improve_iters}/{early_stop_patience}"
+                        )
+                        if no_improve_iters >= early_stop_patience:
+                            logger.info(f"Early stopping triggered ({early_stop_metric}).")
+                            break
+
         logger.info(f"\n{'='*70}")
         logger.info(f"Training completed!")
         logger.info(f"{'='*70}")
@@ -1939,6 +1999,10 @@ def _normalize_config_keys(config: Dict[str, Any]) -> Dict[str, Any]:
     config.setdefault('arch', 'resnet')
     config.setdefault('num_transformer_layers', 4)
     config.setdefault('num_attention_heads', 4)
+    config.setdefault('early_stop_patience', 0)
+    config.setdefault('early_stop_metric', 'none')
+    config.setdefault('early_stop_min_delta', 0.0)
+    config.setdefault('early_stop_after', 0)
 
     num_selfplay_iterations = int(config.get('num_selfplay_iterations', 0) or 0)
     num_parallel_games = int(config.get('num_parallel_games', 0) or 0)
@@ -2020,7 +2084,7 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'num_iterations': 20,
             'num_selfplay_iterations': 512,
             'num_parallel_games': 8,
-            'num_epochs': 6,
+            'num_epochs': 5,
             'batch_size': 128,
             'temperature': 1.0,
             'dirichlet_epsilon': 0.2,
@@ -2051,7 +2115,7 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'num_iterations': 5,
             'num_selfplay_iterations': 500,
             'num_parallel_games': 100,
-            'num_epochs': 8,
+            'num_epochs': 5,
             'batch_size': 128,
             'temperature': 1.0,
             'dirichlet_epsilon': 0.25,
@@ -2083,10 +2147,10 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'weight_decay': 0.00025,
             'C': 2.5,
             'num_searches': 256,
-            'num_iterations': 10,
+            'num_iterations': 5,
             'num_selfplay_iterations': 500,
             'num_parallel_games': 100,
-            'num_epochs': 8,
+            'num_epochs': 5,
             'batch_size': 128,
             'temperature': 1.00,
             'dirichlet_epsilon': 0.25,
@@ -2198,6 +2262,17 @@ def parse_args() -> argparse.Namespace:
                        help='Enable numba fast-path for Othello move generation')
     parser.add_argument('--no-numba-othello', dest='use_numba_othello', action='store_false',
                        help='Disable numba fast-path for Othello move generation')
+
+    # Early stopping (optional)
+    parser.add_argument('--early-stop-patience', type=int, dest='early_stop_patience',
+                       help='Stop after N iterations without improvement (0 disables)')
+    parser.add_argument('--early-stop-metric', type=str, dest='early_stop_metric',
+                       choices=['none', 'train_loss', 'policy_loss', 'value_loss', 'arena_win_rate', 'arena_rejects'],
+                       help='Metric to monitor for early stopping')
+    parser.add_argument('--early-stop-min-delta', type=float, dest='early_stop_min_delta',
+                       help='Minimum change to qualify as improvement')
+    parser.add_argument('--early-stop-after', type=int, dest='early_stop_after',
+                       help='Start checking early stop after this iteration (0 = immediately, otherwise 1-indexed)')
 
     # System
     parser.add_argument('--device', type=str, default='auto',
@@ -2403,6 +2478,10 @@ def main():
         'arena_games': config.get('arena_games', 0),
         'arena_interval': config.get('arena_interval', 1),
         'arena_win_rate': config.get('arena_win_rate', 0.55),
+        'early_stop_patience': int(config.get('early_stop_patience', 0) or 0),
+        'early_stop_metric': str(config.get('early_stop_metric', 'none') or 'none'),
+        'early_stop_min_delta': float(config.get('early_stop_min_delta', 0.0) or 0.0),
+        'early_stop_after': int(config.get('early_stop_after', 0) or 0),
     }
 
     logger.info("Hyperparameters:")
@@ -2414,6 +2493,8 @@ def main():
     logger.info(f"  Replay buffer: {training_args['memory_size']:,} | DataLoader workers: {training_args['data_loader_workers']} | pin_memory: {training_args['pin_memory']}")
     logger.info(f"  Arena: games={training_args['arena_games']}, interval={training_args['arena_interval']}, accept if win_rate>={training_args['arena_win_rate']*100:.1f}%")
     logger.info(f"  AMP: {'on' if training_args['use_amp'] else 'off'}; compile: {'on' if config.get('use_compile', False) else 'off'}; cudnn.benchmark: {'on' if training_args['cudnn_benchmark'] else 'off'}")
+    if training_args['early_stop_patience'] > 0 and str(training_args['early_stop_metric']).lower() not in ('none', ''):
+        logger.info(f"  Early stop: metric={training_args['early_stop_metric']}, patience={training_args['early_stop_patience']}, min_delta={training_args['early_stop_min_delta']}, after={training_args['early_stop_after']}")
 
     # Setup TensorBoard
     writer = None

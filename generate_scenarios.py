@@ -35,6 +35,10 @@ def main():
         "mcts_async",
         "mcts_max_batch_size",
         "arena_games",
+        "early_stop_patience",
+        "early_stop_metric",
+        "early_stop_min_delta",
+        "early_stop_after",
         "memory_size",
         "data_loader_workers",
         "eval_num_searches",
@@ -63,6 +67,11 @@ def main():
         # Async batching improves throughput at high parallelism
         "mcts_async": True,
         "arena_games": 0,
+        # Early stopping (set patience=0 to disable)
+        "early_stop_patience": 10,
+        "early_stop_metric": "train_loss",
+        "early_stop_min_delta": 0.001,
+        "early_stop_after": 10,
         "memory_size": 500000,
         "data_loader_workers": 1,
         "eval_temperature": 0.1,
