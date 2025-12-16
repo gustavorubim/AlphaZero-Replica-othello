@@ -94,32 +94,48 @@ graph TD
 
 2.  Create a Python environment and install dependencies with **uv** (recommended).
 
-    Prereqs: Python 3.10+ and uv installed.
-    - Install uv (once): `curl -LsSf https://astral.sh/uv/install.sh | sh`
-      - Or via Homebrew: `brew install uv`
+    Prereqs: Python 3.10+ and `uv` installed.
 
-    Then from the repo root:
+    Install `uv`:
+    - Windows (PowerShell): `irm https://astral.sh/uv/install.ps1 | iex`
+    - macOS/Linux: `curl -LsSf https://astral.sh/uv/install.sh | sh`
+
+    Create + activate a local virtualenv:
+    - Windows (PowerShell):
+      ```powershell
+      uv venv
+      .\.venv\Scripts\activate
+      ```
+    - macOS/Linux (bash/zsh):
+      ```bash
+      uv venv
+      source .venv/bin/activate
+      ```
+
+    Install PyTorch (pick one):
+    - NVIDIA CUDA (example: CUDA 12.1):
+      ```bash
+      uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
+      ```
+    - CPU-only:
+      ```bash
+      uv pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cpu
+      ```
+
+    Install the remaining project dependencies:
     ```bash
-    # Create and activate a local virtualenv in .venv
-    uv venv
-    source .venv/bin/activate  # zsh/bash
-
-    # Install exact deps from requirements.txt
     uv pip install -r requirements.txt
     ```
 
     Sanity check:
     ```bash
-    python -c "import torch; print(torch.__version__)"
+    python -c "import torch; print(torch.__version__, torch.cuda.is_available())"
     python fullpipe.py --help
     ```
 
-    If you prefer pip/venv instead of uv:
-    ```bash
-    python -m venv .venv
-    source .venv/bin/activate
-    pip install -r requirements.txt
-    ```
+    Notes:
+    - On Windows, `torch.compile` may require Triton; if it’s unavailable, this repo will automatically fall back to eager mode even if `--use-compile` is set.
+    - `numba` is used for optional Othello speedups and the `mcts_backend=numba` scenarios.
 
 ### Training a Model
 

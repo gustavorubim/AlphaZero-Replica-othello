@@ -2,9 +2,9 @@
 # Install with: pip install -r requirements.txt
 
 # Core ML Framework
-torch>=2.0.0          # PyTorch for neural networks and tensor operations
+torch>=2.0.0          # PyTorch for neural networks and tensor operations (install CUDA-enabled build separately as needed)
                       # Includes torch.nn, torch.optim, torch.cuda support
-                      # torch.compile() available in 2.0+
+                      # torch.compile() available in 2.0+ (Windows may not have Triton; compile may auto-disable)
 
 # Numerical Computing
 numpy>=1.21.0         # Array operations, game state representation
@@ -16,11 +16,13 @@ tqdm>=4.65.0          # Training progress visualization
 # Visualization & Monitoring
 tensorboard>=2.13.0   # Training metrics visualization and experiment tracking
                       # View with: tensorboard --logdir runs
+matplotlib>=3.7.0     # Used by analyze_scenarios.py for plots
 
 # Web Interface (optional, for app.py)
 flask>=2.3.0          # Web server for playing against trained models
                       # Required only if running app.py
 
 # Optional: Performance & Utilities
+numba>=0.59.0         # Optional speedups for Othello move gen + numba MCTS backend
 # psutil>=5.9.0       # System memory monitoring (optional)
 # GPUtil>=1.4.0       # GPU memory monitoring (optional)

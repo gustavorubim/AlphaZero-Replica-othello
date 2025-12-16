@@ -64,6 +64,8 @@ def build_command(row, output_dir, repo_root):
         cmd.append("--use-amp")
     if str(row["use_compile"]).lower() in ("1", "true", "yes"):
         cmd.append("--use-compile")
+    if str(row.get("cudnn_benchmark", "")).lower() in ("1", "true", "yes"):
+        cmd.append("--cudnn-benchmark")
     if row.get("mcts_backend"):
         cmd += ["--mcts-backend", str(row["mcts_backend"])]
     if row.get("numba_threads") not in (None, "", "0", 0):

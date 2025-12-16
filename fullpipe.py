@@ -151,6 +151,19 @@ def count_parameters(model: nn.Module) -> int:
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
+def _triton_is_available() -> bool:
+    """
+    torch.compile on CUDA typically relies on Triton via torch._inductor.
+    On some Windows installs Triton is unavailable; detect this early to avoid runtime crashes.
+    """
+    try:
+        import triton  # type: ignore
+        _ = triton.__version__
+        return True
+    except Exception:
+        return False
+
+
 class ReplayDataset(Dataset):
     """Simple dataset wrapper around a replay buffer (sequence of tuples)."""
     def __init__(self, buffer: deque):
@@ -2009,7 +2022,7 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'num_parallel_games': 8,
             'num_epochs': 6,
             'batch_size': 128,
-            'temperature': 1.2,
+            'temperature': 1.0,
             'dirichlet_epsilon': 0.2,
             'dirichlet_alpha': 0.3,
             'tensorboard_enabled': True,
@@ -2035,12 +2048,12 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'weight_decay': 0.0002,
             'C': 2.5,
             'num_searches': 30,
-            'num_iterations': 10,
+            'num_iterations': 5,
             'num_selfplay_iterations': 500,
             'num_parallel_games': 100,
             'num_epochs': 8,
             'batch_size': 128,
-            'temperature': 1.25,
+            'temperature': 1.0,
             'dirichlet_epsilon': 0.25,
             'dirichlet_alpha': 0.3,
             'tensorboard_enabled': True,
@@ -2075,7 +2088,7 @@ def get_default_config(game_name: str) -> Dict[str, Any]:
             'num_parallel_games': 100,
             'num_epochs': 8,
             'batch_size': 128,
-            'temperature': 1.25,
+            'temperature': 1.00,
             'dirichlet_epsilon': 0.25,
             'dirichlet_alpha': 0.3,
             'tensorboard_enabled': True,
@@ -2257,7 +2270,13 @@ def main():
 
     # Override with command-line arguments
     for key, value in vars(args).items():
-        if value is not None and key in config:
+        if value is None:
+            continue
+        # CLI uses --num-hidden (args.num_hidden) but config uses num_hidden_channels.
+        if key == "num_hidden":
+            config["num_hidden_channels"] = value
+            continue
+        if key in config:
             config[key] = value
 
     config = _normalize_config_keys(config)
@@ -2320,12 +2339,25 @@ def main():
             config['num_hidden_channels'],
             device
         )
+
     if config.get('use_compile', False):
-        try:
-            model = torch.compile(model)
-            logger.info("Model compiled with torch.compile()")
-        except Exception as e:
-            logger.warning(f"torch.compile failed, continuing without compile: {e}")
+        # Prefer to fail fast here rather than crash later during self-play/training.
+        if device.type == "cuda" and not _triton_is_available():
+            logger.warning("torch.compile requested but Triton is not available; continuing without compile.")
+            config["use_compile"] = False
+        else:
+            uncompiled_model = model
+            try:
+                model = torch.compile(model)
+                # Trigger compilation immediately so we can fall back cleanly if it fails.
+                with torch.no_grad():
+                    dummy = torch.zeros((1, 3, game.row_count, game.column_count), device=device, dtype=torch.float32)
+                    _ = model(dummy)
+                logger.info("Model compiled with torch.compile()")
+            except Exception as e:
+                logger.warning(f"torch.compile failed, continuing without compile: {e}")
+                model = uncompiled_model
+                config["use_compile"] = False
 
     param_count = count_parameters(model)
     logger.info(f"Model: {arch} - params={param_count/1e6:.1f}M")

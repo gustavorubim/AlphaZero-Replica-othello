@@ -29,6 +29,7 @@ def main():
         "weight_decay",
         "use_amp",
         "use_compile",
+        "cudnn_benchmark",
         "mcts_backend",
         "numba_threads",
         "mcts_async",
@@ -51,8 +52,10 @@ def main():
         "learning_rate": 0.001,
         "weight_decay": 0.0002,
         "use_amp": True,
-        # torch.compile requires a working Triton install; keep off by default on Windows.
+        # Enable torch.compile for faster forward/backward when supported by your setup.
         "use_compile": False,
+        # Enable cudnn.benchmark to select faster convolution kernels for fixed input sizes (CUDA only).
+        "cudnn_benchmark": True,
         # New, faster backend for Othello: compiled Numba tree search.
         "mcts_backend": "numba",
         # Use available CPU cores for Numba-parallel sections (tune per machine).
@@ -60,7 +63,7 @@ def main():
         # Async batching improves throughput at high parallelism
         "mcts_async": True,
         "arena_games": 0,
-        "memory_size": 200000,
+        "memory_size": 500000,
         "data_loader_workers": 1,
         "eval_temperature": 0.1,
         "eval_c_puct": 2.5,
@@ -161,4 +164,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
