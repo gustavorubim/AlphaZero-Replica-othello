@@ -298,11 +298,14 @@ This generates `scenarios.csv`, which defines the hyperparameters for each run (
 ### 2. Run Training (`run_scenarios.py`)
 Execute the scenarios defined in the CSV. Each scenario runs in its own isolated directory under `outputs/`.
 ```bash
-# Run all scenarios
+# Run scenarios (incremental by default: skips scenarios whose `outputs/<scenario_id>/` folder already exists)
 python run_scenarios.py --csv scenarios.csv
 
 # Run a specific number of scenarios (e.g., for testing)
 python run_scenarios.py --limit 1
+
+# Re-run scenarios even if outputs already exist
+python run_scenarios.py --run-all
 ```
 
 ### 3. Evaluate Results (`tournament.py`)

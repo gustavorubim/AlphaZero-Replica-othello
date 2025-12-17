@@ -91,7 +91,13 @@ def build_command(row, output_dir, repo_root):
     return cmd
 
 
-def run_scenarios(csv_path: Path, limit: Optional[int] = None, start_at: int = 0):
+def run_scenarios(
+    csv_path: Path,
+    limit: Optional[int] = None,
+    start_at: int = 0,
+    *,
+    run_all: bool = False,
+):
     with csv_path.open("r", newline="") as f:
         reader = list(csv.DictReader(f))
 
@@ -107,6 +113,10 @@ def run_scenarios(csv_path: Path, limit: Optional[int] = None, start_at: int = 0
     for idx, row in enumerate(reader, start=1 + start_at):
         scenario_id = row.get("scenario_id") or f"scenario_{idx}"
         output_dir = outputs_root / scenario_id
+        if not run_all and output_dir.exists():
+            print(f"[{idx}] Skipping {scenario_id}: folder already exists at {output_dir}")
+            continue
+
         output_dir.mkdir(parents=True, exist_ok=True)
 
         # Ensure config.json is available in the working directory
@@ -127,9 +137,15 @@ def parse_args():
     parser.add_argument("--csv", type=Path, default=Path("scenarios.csv"), help="Path to scenarios CSV")
     parser.add_argument("--limit", type=int, help="Max scenarios to run")
     parser.add_argument("--start-at", type=int, default=0, help="Skip the first N scenarios")
+    parser.add_argument("--run-all", action="store_true", help="Run scenarios even if outputs already exist")
     return parser.parse_args()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    run_scenarios(args.csv, limit=args.limit, start_at=args.start_at)
+    run_scenarios(
+        args.csv,
+        limit=args.limit,
+        start_at=args.start_at,
+        run_all=args.run_all,
+    )
