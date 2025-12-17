@@ -1541,6 +1541,10 @@ class AlphaZeroParallel:
             player = self.game.get_opponent(player)
 
         # Return memory and statistics
+        total = len(game_outcomes)
+        wins = int(np.sum(np.array(game_outcomes) == 1)) if total > 0 else 0
+        draws = int(np.sum(np.array(game_outcomes) == 0)) if total > 0 else 0
+        losses = int(np.sum(np.array(game_outcomes) == -1)) if total > 0 else 0
         stats = {
             'game_lengths': game_lengths,
             'game_outcomes': game_outcomes,
@@ -1548,9 +1552,9 @@ class AlphaZeroParallel:
             'avg_game_length': np.mean(game_lengths) if game_lengths else 0,
             'avg_disc_diff': float(np.mean(disc_diffs)) if disc_diffs else 0.0,
             'disc_diff_std': float(np.std(disc_diffs)) if disc_diffs else 0.0,
-            'win_rate': np.mean([1 for o in game_outcomes if o == 1]) if game_outcomes else 0,
-            'draw_rate': np.mean([1 for o in game_outcomes if o == 0]) if game_outcomes else 0,
-            'loss_rate': np.mean([1 for o in game_outcomes if o == -1]) if game_outcomes else 0,
+            'win_rate': (wins / total) if total > 0 else 0.0,
+            'draw_rate': (draws / total) if total > 0 else 0.0,
+            'loss_rate': (losses / total) if total > 0 else 0.0,
             'avg_policy_entropy': float(np.mean(policy_entropies)) if policy_entropies else 0.0,
             'avg_valid_moves': float(np.mean(valid_move_counts)) if valid_move_counts else 0.0,
             'pass_rate': float(pass_moves / len(policy_entropies)) if policy_entropies else 0.0,
@@ -1795,9 +1799,14 @@ class AlphaZeroParallel:
             avg_game_length = np.mean([s['avg_game_length'] for s in all_stats])
             avg_disc_diff = np.mean([s['avg_disc_diff'] for s in all_stats]) if all_stats else 0.0
             disc_diff_std = np.mean([s['disc_diff_std'] for s in all_stats]) if all_stats else 0.0
-            win_rate = np.mean([s['win_rate'] for s in all_stats])
-            draw_rate = np.mean([s['draw_rate'] for s in all_stats])
-            loss_rate = np.mean([s['loss_rate'] for s in all_stats])
+            if total_games > 0:
+                win_rate = sum(s['win_rate'] * s['num_games'] for s in all_stats) / total_games
+                draw_rate = sum(s['draw_rate'] * s['num_games'] for s in all_stats) / total_games
+                loss_rate = sum(s['loss_rate'] * s['num_games'] for s in all_stats) / total_games
+            else:
+                win_rate = 0.0
+                draw_rate = 0.0
+                loss_rate = 0.0
             avg_policy_entropy = np.mean([s['avg_policy_entropy'] for s in all_stats]) if all_stats else 0.0
             avg_valid_moves = np.mean([s['avg_valid_moves'] for s in all_stats]) if all_stats else 0.0
             pass_rate = np.mean([s['pass_rate'] for s in all_stats]) if all_stats else 0.0
