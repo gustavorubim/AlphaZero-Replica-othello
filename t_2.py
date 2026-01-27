@@ -34,7 +34,7 @@ import os
 import numpy as np
 import torch
 
-from fullpipe import Othello, ResNet, ConvNet, TransformerNet, MCTS, MCTSNumbaParallel, NUMBA_AVAILABLE
+from fullpipe import Othello, ConnectFour, ResNet, ConvNet, TransformerNet, MCTS, MCTSNumbaParallel, NUMBA_AVAILABLE
 
 
 @dataclass
@@ -193,7 +193,7 @@ class MCTSAgent(Agent):
             "numba_threads": int(numba_threads),
         }
         backend = str(eval_args.get("mcts_backend", "python")).lower()
-        if backend in ("auto", "numba") and NUMBA_AVAILABLE and isinstance(game, Othello):
+        if backend in ("auto", "numba") and NUMBA_AVAILABLE and isinstance(game, (Othello, ConnectFour)):
             self.mcts = MCTSNumbaParallel(game, eval_args, model)
         else:
             self.mcts = MCTS(game, eval_args, model)
@@ -263,14 +263,25 @@ class GreedyMobilityAgent(Agent):
 
 
 class MinimaxAgent(Agent):
-    """Minimax agent with alpha-beta pruning and simple heuristic (mobility + corners)."""
+    """Minimax agent with alpha-beta pruning and game-specific heuristics."""
 
     def __init__(self, game, depth=3):
         self.game = game
         self.depth = depth
+        self._is_othello = repr(game) == "Othello"
+        self._is_connect_four = repr(game) == "ConnectFour"
 
     def evaluate(self, state, player):
-        # Heuristic evaluation for Othello
+        if self._is_othello:
+            return self._evaluate_othello(state)
+        elif self._is_connect_four:
+            return self._evaluate_connect_four(state)
+        else:
+            # Generic fallback: just count pieces
+            return float(np.sum(state == 1) - np.sum(state == -1))
+
+    def _evaluate_othello(self, state):
+        """Othello heuristic: mobility + corners + disc count."""
         my_moves = np.sum(self.game.get_valid_moves(state))
         opp_state = self.game.change_perspective(state.copy(), -1)
         opp_moves = np.sum(self.game.get_valid_moves(opp_state))
@@ -279,24 +290,133 @@ class MinimaxAgent(Agent):
         corners = [(0, 0), (0, 7), (7, 0), (7, 7)]
         my_corners = 0
         opp_corners = 0
-        board = state 
+        board = state
         for r, c in corners:
             if board[r, c] == 1:
                 my_corners += 1
             elif board[r, c] == -1:
                 opp_corners += 1
         corner_score = my_corners - opp_corners
-        
+
         my_discs = np.sum(board == 1)
         opp_discs = np.sum(board == -1)
         disc_score = my_discs - opp_discs
-        
+
         return 10.0 * mobility + 100.0 * corner_score + 1.0 * disc_score
 
-    def negamax(self, state, depth, alpha, beta):
-        term_value, terminated = self.game.get_value_and_terminated(state, 0, 1) 
-        if terminated:
-            return term_value * 10000.0, None 
+    def _evaluate_connect_four(self, state):
+        """Connect Four heuristic: center control + threats + connectivity."""
+        score = 0.0
+        rows, cols = state.shape
+
+        # 1. Center column control (columns 2,3,4 are strategic for 7-column board)
+        center_cols = [cols // 2 - 1, cols // 2, cols // 2 + 1]  # [2, 3, 4]
+        for col in center_cols:
+            weight = 3.0 if col == cols // 2 else 2.0  # Middle column most valuable
+            for row in range(rows):
+                if state[row, col] == 1:
+                    score += weight
+                elif state[row, col] == -1:
+                    score -= weight
+
+        # 2. Threat detection (3-in-a-row with playable empty spot)
+        my_threats = self._count_connect_four_threats(state, 1)
+        opp_threats = self._count_connect_four_threats(state, -1)
+        score += 50.0 * my_threats
+        score -= 50.0 * opp_threats
+
+        # 3. Connected pairs (2-in-a-row patterns)
+        my_pairs = self._count_connected_pairs(state, 1)
+        opp_pairs = self._count_connected_pairs(state, -1)
+        score += 5.0 * my_pairs
+        score -= 5.0 * opp_pairs
+
+        # 4. Connected triples without immediate win (potential)
+        my_triples = self._count_connected_triples(state, 1)
+        opp_triples = self._count_connected_triples(state, -1)
+        score += 20.0 * my_triples
+        score -= 20.0 * opp_triples
+
+        return score
+
+    def _count_connect_four_threats(self, state, player):
+        """Count 3-in-a-row with playable empty spot that can become 4."""
+        threats = 0
+        rows, cols = state.shape
+        directions = [(0, 1), (1, 0), (1, 1), (1, -1)]
+
+        for r in range(rows):
+            for c in range(cols):
+                for dr, dc in directions:
+                    threats += self._check_threat_pattern(state, r, c, dr, dc, player)
+        return threats
+
+    def _check_threat_pattern(self, state, r, c, dr, dc, player):
+        """Check for threatening patterns (3 player pieces + 1 playable empty)."""
+        rows, cols = state.shape
+        pieces = []
+        positions = []
+
+        # Collect 4 positions in this direction
+        for i in range(4):
+            nr, nc = r + i * dr, c + i * dc
+            if 0 <= nr < rows and 0 <= nc < cols:
+                pieces.append(state[nr, nc])
+                positions.append((nr, nc))
+            else:
+                return 0  # Out of bounds
+
+        # Check for pattern: exactly 3 player pieces and 1 empty
+        if pieces.count(player) == 3 and pieces.count(0) == 1:
+            empty_idx = pieces.index(0)
+            empty_r, empty_c = positions[empty_idx]
+            # Check if empty spot is playable (bottom row or has piece below)
+            if empty_r == rows - 1 or state[empty_r + 1, empty_c] != 0:
+                return 1
+        return 0
+
+    def _count_connected_pairs(self, state, player):
+        """Count 2-in-a-row patterns."""
+        pairs = 0
+        rows, cols = state.shape
+        directions = [(0, 1), (1, 0), (1, 1), (1, -1)]
+
+        for r in range(rows):
+            for c in range(cols):
+                if state[r, c] == player:
+                    for dr, dc in directions:
+                        nr, nc = r + dr, c + dc
+                        if 0 <= nr < rows and 0 <= nc < cols and state[nr, nc] == player:
+                            pairs += 1
+        return pairs // 2  # Avoid double counting
+
+    def _count_connected_triples(self, state, player):
+        """Count 3-in-a-row patterns (not necessarily winning threats)."""
+        triples = 0
+        rows, cols = state.shape
+        directions = [(0, 1), (1, 0), (1, 1), (1, -1)]
+
+        for r in range(rows):
+            for c in range(cols):
+                if state[r, c] == player:
+                    for dr, dc in directions:
+                        count = 1
+                        for i in range(1, 3):
+                            nr, nc = r + i * dr, c + i * dc
+                            if 0 <= nr < rows and 0 <= nc < cols and state[nr, nc] == player:
+                                count += 1
+                            else:
+                                break
+                        if count >= 3:
+                            triples += 1
+        return triples // 3  # Avoid triple counting
+
+    def negamax(self, state, depth, alpha, beta, last_action=None):
+        # Check terminal state - need last action for Connect Four
+        if last_action is not None:
+            term_value, terminated = self.game.get_value_and_terminated(state, last_action, 1)
+            if terminated:
+                return term_value * 10000.0, None
 
         if depth == 0:
             return self.evaluate(state, 1), None
@@ -304,19 +424,23 @@ class MinimaxAgent(Agent):
         valid = self.game.get_valid_moves(state)
         actions = np.nonzero(valid)[0]
         if len(actions) == 0:
-             return self.evaluate(state, 1), None
+            # No valid moves - check if game over
+            if self._is_connect_four:
+                # For Connect Four, no valid moves means draw (board full)
+                return 0.0, None
+            return self.evaluate(state, 1), None
 
         max_val = -float('inf')
         best_action = actions[0]
 
-        np.random.shuffle(actions) 
+        np.random.shuffle(actions)
 
         for action in actions:
             next_state = self.game.get_next_state(state.copy(), action, 1)
             next_state_canonical = self.game.change_perspective(next_state, -1)
-            val, _ = self.negamax(next_state_canonical, depth - 1, -beta, -alpha)
+            val, _ = self.negamax(next_state_canonical, depth - 1, -beta, -alpha, int(action))
             val = -val
-            
+
             if val > max_val:
                 max_val = val
                 best_action = action
@@ -327,7 +451,7 @@ class MinimaxAgent(Agent):
 
     def select_action(self, state, player):
         canonical_state = self.game.change_perspective(state, player)
-        _, action = self.negamax(canonical_state, self.depth, -float('inf'), float('inf'))
+        _, action = self.negamax(canonical_state, self.depth, -float('inf'), float('inf'), None)
         return action
 
 
@@ -506,7 +630,12 @@ def make_baseline_entries() -> List[ModelEntry]:
         )
     return entries
 def run_single_elim(entries: List[ModelEntry], args, device) -> Tuple[str, Dict[str, int]]:
-    game = Othello()
+    # Select game based on --game argument
+    if args.game == "connect_four":
+        game = ConnectFour()
+    else:
+        game = Othello()
+    print(f"Running tournament for {game}")
     models = {e.scenario_id: build_model(game, e, device) for e in entries if not e.is_baseline}
     agents: Dict[str, Agent] = {}
     for e in entries:
@@ -605,6 +734,7 @@ def main():
     parser.add_argument("--numba-threads", type=int, default=24, help="Numba thread count (0=default)")
     parser.add_argument("--use-amp", action="store_true", help="Enable autocast AMP for eval on cuda/mps")
     parser.add_argument("--seed", type=int, default=0, help="RNG seed (0 = no seeding)")
+    parser.add_argument("--game", type=str, default="othello", choices=["othello", "connect_four"], help="Game to run tournament for")
     args = parser.parse_args()
 
     if args.seed:

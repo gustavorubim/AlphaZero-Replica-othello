@@ -509,6 +509,313 @@ if NUMBA_AVAILABLE:
                 cur = p
 
 
+    # ───────────────────────────────────────────────────────────────────────────
+    # CONNECT FOUR NUMBA FUNCTIONS
+    # ───────────────────────────────────────────────────────────────────────────
+
+    @njit(cache=True)
+    def _connect_four_valid_moves_numba(state):
+        """
+        Numba-accelerated valid move computation for 6x7 Connect Four.
+        Returns (7,) uint8 array where 1 = column playable, 0 = full.
+        """
+        cols = state.shape[1]
+        valid = np.zeros(cols, dtype=np.uint8)
+        for col in range(cols):
+            if state[0, col] == 0:  # Top row empty = column playable
+                valid[col] = 1
+        return valid
+
+    @njit(cache=True)
+    def _connect_four_find_row_numba(state, col):
+        """Find the lowest empty row in a column. Returns -1 if column is full."""
+        rows = state.shape[0]
+        for row in range(rows - 1, -1, -1):
+            if state[row, col] == 0:
+                return row
+        return -1
+
+    @njit(cache=True)
+    def _connect_four_next_state_numba(state, action, player):
+        """
+        Numba-accelerated get_next_state for Connect Four.
+        Modifies state in-place and returns it.
+        action: column index (0-6)
+        """
+        row = _connect_four_find_row_numba(state, action)
+        if row >= 0:
+            state[row, action] = player
+        return state
+
+    @njit(cache=True)
+    def _connect_four_check_win_numba(state, last_row, last_col, player):
+        """
+        Check if the last move resulted in 4-in-a-row.
+        Returns True if player wins.
+        """
+        rows, cols = state.shape
+        # Check 4 directions: horizontal, vertical, diagonal down-right, diagonal down-left
+        directions = ((0, 1), (1, 0), (1, 1), (1, -1))
+
+        for d in range(4):
+            dr = directions[d][0]
+            dc = directions[d][1]
+            count = 1  # Count the placed piece
+
+            # Count in positive direction
+            r, c = last_row + dr, last_col + dc
+            while 0 <= r < rows and 0 <= c < cols and state[r, c] == player:
+                count += 1
+                r += dr
+                c += dc
+
+            # Count in negative direction
+            r, c = last_row - dr, last_col - dc
+            while 0 <= r < rows and 0 <= c < cols and state[r, c] == player:
+                count += 1
+                r -= dr
+                c -= dc
+
+            if count >= 4:
+                return True
+        return False
+
+    @njit(cache=True)
+    def _connect_four_terminal_value_numba(state, last_action):
+        """
+        Return (value, is_terminal) for Connect Four.
+        Checks win condition and board full.
+        Value is from perspective of player who just moved (+1 = current player won).
+
+        Note: This is called AFTER perspective flip, so we check if player -1 won
+        (which means the previous player, from current perspective, won).
+        """
+        rows, cols = state.shape
+
+        # Find the row where last piece was placed
+        last_col = last_action
+        last_row = -1
+        for r in range(rows):
+            if state[r, last_col] != 0:
+                last_row = r
+                break
+
+        if last_row >= 0:
+            # Check if -1 won (the player who just moved, before perspective flip)
+            player = state[last_row, last_col]
+            if _connect_four_check_win_numba(state, last_row, last_col, player):
+                # The player at this position won; from current perspective that's -1
+                # which means the previous player won, so current player lost
+                return -1.0, True
+
+        # Check if board is full (draw)
+        board_full = True
+        for c in range(cols):
+            if state[0, c] == 0:
+                board_full = False
+                break
+
+        if board_full:
+            return 0.0, True
+
+        return 0.0, False
+
+    @njit(cache=True, parallel=True)
+    def _encode_connect_four_states_numba(states_i8, out_f32):
+        """
+        Encode batch of Connect Four states to (B, 3, 6, 7) float32.
+        Channel order: opponent (-1), empty (0), current (+1).
+        """
+        bsz = states_i8.shape[0]
+        rows = states_i8.shape[1]
+        cols = states_i8.shape[2]
+        for b in prange(bsz):
+            for r in range(rows):
+                for c in range(cols):
+                    v = states_i8[b, r, c]
+                    out_f32[b, 0, r, c] = 1.0 if v == -1 else 0.0
+                    out_f32[b, 1, r, c] = 1.0 if v == 0 else 0.0
+                    out_f32[b, 2, r, c] = 1.0 if v == 1 else 0.0
+
+    @njit(cache=True, parallel=True)
+    def _mcts_numba_select_leaves_c4(
+        node_states,
+        expanded,
+        node_visits,
+        edge_N,
+        edge_W,
+        edge_P,
+        child,
+        parent_node,
+        parent_action,
+        node_count,
+        cpuct,
+    ):
+        """
+        One MCTS simulation step for all games (Connect Four version).
+
+        Returns:
+          leaf_nodes: (G,) int16 node index to expand, or -1 if terminal handled.
+        """
+        num_games = node_states.shape[0]
+        rows = node_states.shape[2]
+        cols = node_states.shape[3]
+        action_size = edge_P.shape[2]
+        leaf_nodes = np.full((num_games,), -1, dtype=np.int16)
+
+        for g in prange(num_games):
+            node = 0
+            last_action = -1
+
+            # Traverse until an unexpanded node is reached.
+            while expanded[g, node] != 0:
+                # Select action by PUCT over valid moves.
+                state = node_states[g, node]
+                valid = _connect_four_valid_moves_numba(state)
+                sqrt_visits = math.sqrt(max(1, node_visits[g, node]))
+                best_action = -1
+                best_ucb = -1e30
+
+                for a in range(action_size):
+                    if valid[a] == 0:
+                        continue
+                    n = edge_N[g, node, a]
+                    if n == 0:
+                        q = 0.5  # 0.5*(1 + 0)
+                    else:
+                        q = 0.5 * (1.0 + (edge_W[g, node, a] / n))
+                    u = cpuct * (sqrt_visits / (n + 1.0)) * edge_P[g, node, a]
+                    ucb = q + u
+                    if ucb > best_ucb:
+                        best_ucb = ucb
+                        best_action = a
+
+                if best_action < 0:
+                    break
+
+                nxt = child[g, node, best_action]
+                if nxt < 0:
+                    nxt = node_count[g]
+                    node_count[g] = nxt + 1
+                    child[g, node, best_action] = nxt
+
+                    # Initialize child node and state.
+                    parent_node[g, nxt] = node
+                    parent_action[g, nxt] = best_action
+                    expanded[g, nxt] = 0
+                    node_visits[g, nxt] = 0
+                    for a in range(action_size):
+                        child[g, nxt, a] = -1
+                        edge_N[g, nxt, a] = 0
+                        edge_W[g, nxt, a] = 0.0
+                        edge_P[g, nxt, a] = 0.0
+
+                    # Copy parent state then apply action as player=+1, then flip perspective.
+                    for r in range(rows):
+                        for c in range(cols):
+                            node_states[g, nxt, r, c] = node_states[g, node, r, c]
+                    _connect_four_next_state_numba(node_states[g, nxt], best_action, 1)
+                    for r in range(rows):
+                        for c in range(cols):
+                            node_states[g, nxt, r, c] = -node_states[g, nxt, r, c]
+
+                last_action = best_action
+                node = nxt
+
+            # Leaf reached: either terminal or needs NN expansion.
+            if last_action >= 0:
+                v, is_term = _connect_four_terminal_value_numba(node_states[g, node], last_action)
+            else:
+                # Root node or no action taken - check if board is full
+                is_term = True
+                for c in range(cols):
+                    if node_states[g, node, 0, c] == 0:
+                        is_term = False
+                        break
+                v = 0.0
+
+            if is_term:
+                # Backpropagate terminal value.
+                cur = node
+                value = v
+                node_visits[g, cur] += 1
+                while parent_node[g, cur] >= 0:
+                    p = parent_node[g, cur]
+                    a = parent_action[g, cur]
+                    value = -value
+                    node_visits[g, p] += 1
+                    edge_N[g, p, a] += 1
+                    edge_W[g, p, a] += value
+                    cur = p
+            else:
+                leaf_nodes[g] = node
+
+        return leaf_nodes
+
+    @njit(cache=True, parallel=True)
+    def _mcts_numba_expand_and_backprop_c4(
+        node_states,
+        expanded,
+        node_visits,
+        edge_N,
+        edge_W,
+        edge_P,
+        parent_node,
+        parent_action,
+        leaf_games,
+        leaf_nodes,
+        leaf_policy,
+        leaf_value,
+    ):
+        """
+        Apply NN policy/value to leaf nodes, expand them, and backpropagate (Connect Four).
+        leaf_policy: (L, A) float32 already softmaxed.
+        leaf_value: (L,) float32 in [-1, 1] from leaf perspective.
+        """
+        lcount = leaf_nodes.shape[0]
+        action_size = leaf_policy.shape[1]
+
+        for i in prange(lcount):
+            g = leaf_games[i]
+            node = leaf_nodes[i]
+
+            # Normalize policy over valid moves at this node and store priors.
+            valid = _connect_four_valid_moves_numba(node_states[g, node])
+            s = 0.0
+            for a in range(action_size):
+                p = leaf_policy[i, a] if valid[a] != 0 else 0.0
+                edge_P[g, node, a] = p
+                s += p
+            if s > 0:
+                inv = 1.0 / s
+                for a in range(action_size):
+                    edge_P[g, node, a] *= inv
+            else:
+                # Fallback uniform over valid.
+                vs = 0
+                for a in range(action_size):
+                    vs += 1 if valid[a] != 0 else 0
+                if vs > 0:
+                    inv = 1.0 / vs
+                    for a in range(action_size):
+                        edge_P[g, node, a] = inv if valid[a] != 0 else 0.0
+
+            expanded[g, node] = 1
+
+            # Backprop from leaf.
+            cur = node
+            value = leaf_value[i]
+            node_visits[g, cur] += 1
+            while parent_node[g, cur] >= 0:
+                p = parent_node[g, cur]
+                a = parent_action[g, cur]
+                value = -value
+                node_visits[g, p] += 1
+                edge_N[g, p, a] += 1
+                edge_W[g, p, a] += value
+                cur = p
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # GAME IMPLEMENTATIONS
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1268,12 +1575,15 @@ class MCTSParallel:
 
 class MCTSNumbaParallel:
     """
-    Othello-only MCTS backend that avoids Python Node objects by keeping the tree
+    Numba-accelerated MCTS backend that avoids Python Node objects by keeping the tree
     in fixed-size numpy arrays and running the inner loop in Numba.
+    Supports Othello and Connect Four.
     """
     def __init__(self, game, args, model):
-        if not (NUMBA_AVAILABLE and isinstance(game, Othello)):
-            raise RuntimeError("MCTSNumbaParallel requires NUMBA and Othello.")
+        if not NUMBA_AVAILABLE:
+            raise RuntimeError("MCTSNumbaParallel requires NUMBA.")
+        if not isinstance(game, (Othello, ConnectFour)):
+            raise RuntimeError("MCTSNumbaParallel requires Othello or ConnectFour.")
         self.game = game
         self.args = args
         self.model = model
@@ -1283,6 +1593,10 @@ class MCTSNumbaParallel:
         self._cpuct = float(self.args['C'])
         self._dirichlet_alpha = float(self.args['dirichlet_alpha'])
         self._dirichlet_epsilon = float(self.args['dirichlet_epsilon'])
+
+        # Game type flags for conditional dispatch
+        self._is_othello = isinstance(game, Othello)
+        self._is_connect_four = isinstance(game, ConnectFour)
 
         self._max_nodes = None
         self._buf = {}
@@ -1294,7 +1608,11 @@ class MCTSNumbaParallel:
         self._max_nodes = max_nodes
         self._buf["num_games"] = num_games
 
-        self._buf["node_states"] = np.zeros((num_games, max_nodes, 8, 8), dtype=np.int8)
+        # Dynamic board dimensions based on game type
+        rows = self.game.row_count
+        cols = self.game.column_count
+
+        self._buf["node_states"] = np.zeros((num_games, max_nodes, rows, cols), dtype=np.int8)
         self._buf["expanded"] = np.zeros((num_games, max_nodes), dtype=np.uint8)
         self._buf["node_visits"] = np.zeros((num_games, max_nodes), dtype=np.int32)
 
@@ -1307,7 +1625,7 @@ class MCTSNumbaParallel:
         self._buf["parent_action"] = np.full((num_games, max_nodes), -1, dtype=np.int16)
         self._buf["node_count"] = np.ones((num_games,), dtype=np.int16)
 
-        self._buf["encoded_all"] = np.empty((num_games, 3, 8, 8), dtype=np.float32)
+        self._buf["encoded_all"] = np.empty((num_games, 3, rows, cols), dtype=np.float32)
 
     @torch.inference_mode()
     def search_probs(self, states: np.ndarray) -> np.ndarray:
@@ -1315,13 +1633,15 @@ class MCTSNumbaParallel:
         Run MCTS and return root action probabilities for each state.
 
         Args:
-            states: (B, 8, 8) int8 in +1-to-play perspective.
+            states: (B, rows, cols) int8 in +1-to-play perspective.
         Returns:
             probs: (B, action_size) float32
         """
         num_games = int(states.shape[0])
         num_searches = int(self.args['num_searches'])
         action_size = int(self.game.action_size)
+        rows = self.game.row_count
+        cols = self.game.column_count
         self._ensure_buffers(num_games, num_searches, action_size)
 
         node_states = self._buf["node_states"]
@@ -1352,8 +1672,11 @@ class MCTSNumbaParallel:
         node_visits[:, 0] = 1
         expanded[:, 0] = 1
 
-        # Root NN eval (batched).
-        _encode_othello_states_numba(states, encoded_all)
+        # Root NN eval (batched) - use game-specific encoding.
+        if self._is_othello:
+            _encode_othello_states_numba(states, encoded_all)
+        else:
+            _encode_connect_four_states_numba(states, encoded_all)
         state_tensor = torch.from_numpy(encoded_all).to(self.model.device)
         with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
             policy_logits, _ = self.model(state_tensor)
@@ -1380,31 +1703,49 @@ class MCTSNumbaParallel:
             p = normalize_policy(root_policy[g], valid)
             edge_P[g, 0, :] = p
 
-        # Simulations.
+        # Simulations - use game-specific MCTS kernels.
         for _ in range(num_searches):
-            leaf_nodes = _mcts_numba_select_leaves(
-                node_states,
-                expanded,
-                node_visits,
-                edge_N,
-                edge_W,
-                edge_P,
-                child,
-                parent_node,
-                parent_action,
-                node_count,
-                self._cpuct,
-            )
+            if self._is_othello:
+                leaf_nodes = _mcts_numba_select_leaves(
+                    node_states,
+                    expanded,
+                    node_visits,
+                    edge_N,
+                    edge_W,
+                    edge_P,
+                    child,
+                    parent_node,
+                    parent_action,
+                    node_count,
+                    self._cpuct,
+                )
+            else:
+                leaf_nodes = _mcts_numba_select_leaves_c4(
+                    node_states,
+                    expanded,
+                    node_visits,
+                    edge_N,
+                    edge_W,
+                    edge_P,
+                    child,
+                    parent_node,
+                    parent_action,
+                    node_count,
+                    self._cpuct,
+                )
 
             # Collect non-terminal leaves.
             leaf_games = np.flatnonzero(leaf_nodes >= 0).astype(np.int16)
             if leaf_games.size == 0:
                 continue
             leaf_node_idx = leaf_nodes[leaf_games].astype(np.int16)
-            # Encode leaf states for NN.
+            # Encode leaf states for NN - use game-specific encoding.
             leaf_states = node_states[leaf_games, leaf_node_idx, :, :]
-            encoded = np.empty((leaf_states.shape[0], 3, 8, 8), dtype=np.float32)
-            _encode_othello_states_numba(leaf_states, encoded)
+            encoded = np.empty((leaf_states.shape[0], 3, rows, cols), dtype=np.float32)
+            if self._is_othello:
+                _encode_othello_states_numba(leaf_states, encoded)
+            else:
+                _encode_connect_four_states_numba(leaf_states, encoded)
 
             batch_tensor = torch.from_numpy(encoded).to(self.model.device)
             with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
@@ -1412,20 +1753,36 @@ class MCTSNumbaParallel:
             policy_probs = torch.softmax(policy_logits, dim=1).to(device="cpu", dtype=torch.float32).numpy()
             values = value_out.to(device="cpu", dtype=torch.float32).view(-1).numpy()
 
-            _mcts_numba_expand_and_backprop(
-                node_states,
-                expanded,
-                node_visits,
-                edge_N,
-                edge_W,
-                edge_P,
-                parent_node,
-                parent_action,
-                leaf_games,
-                leaf_node_idx,
-                policy_probs.astype(np.float32, copy=False),
-                values.astype(np.float32, copy=False),
-            )
+            if self._is_othello:
+                _mcts_numba_expand_and_backprop(
+                    node_states,
+                    expanded,
+                    node_visits,
+                    edge_N,
+                    edge_W,
+                    edge_P,
+                    parent_node,
+                    parent_action,
+                    leaf_games,
+                    leaf_node_idx,
+                    policy_probs.astype(np.float32, copy=False),
+                    values.astype(np.float32, copy=False),
+                )
+            else:
+                _mcts_numba_expand_and_backprop_c4(
+                    node_states,
+                    expanded,
+                    node_visits,
+                    edge_N,
+                    edge_W,
+                    edge_P,
+                    parent_node,
+                    parent_action,
+                    leaf_games,
+                    leaf_node_idx,
+                    policy_probs.astype(np.float32, copy=False),
+                    values.astype(np.float32, copy=False),
+                )
 
         # Build action probs from root visit counts.
         probs = edge_N[:, 0, :].astype(np.float32)
@@ -1453,9 +1810,9 @@ class AlphaZeroParallel:
         _maybe_set_numba_threads(self.args.get("numba_threads"))
         mcts_backend = str(self.args.get("mcts_backend", "python")).lower()
         if mcts_backend == "numba":
-            if NUMBA_AVAILABLE and isinstance(game, Othello):
+            if NUMBA_AVAILABLE and isinstance(game, (Othello, ConnectFour)):
                 self.mcts = MCTSNumbaParallel(game, args, model)
-                logger.info("MCTS backend: numba (array-based)")
+                logger.info(f"MCTS backend: numba (array-based) for {game}")
             else:
                 logger.warning("Requested mcts_backend=numba but unavailable; falling back to python backend.")
                 self.mcts = MCTSParallel(game, args, model)
