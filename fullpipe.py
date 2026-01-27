@@ -1172,44 +1172,111 @@ class ConvNet(nn.Module):
         return policy, value
 
 
+def get_2d_sinusoidal_pos_embed(d_model, height, width):
+    """Generate 2D sinusoidal positional embeddings."""
+    pe = torch.zeros(height * width, d_model)
+    position_h = torch.arange(height).unsqueeze(1).float()
+    position_w = torch.arange(width).unsqueeze(1).float()
+
+    # Use half dimensions for height, half for width
+    d_half = d_model // 2
+    pe_h = torch.zeros(height, d_half)
+    pe_w = torch.zeros(width, d_half)
+
+    div_term_h = torch.exp(torch.arange(0, d_half, 2).float() * -(math.log(10000.0) / d_half))
+    pe_h[:, 0::2] = torch.sin(position_h * div_term_h)
+    pe_h[:, 1::2] = torch.cos(position_h * div_term_h)
+
+    div_term_w = torch.exp(torch.arange(0, d_half, 2).float() * -(math.log(10000.0) / d_half))
+    pe_w[:, 0::2] = torch.sin(position_w * div_term_w)
+    pe_w[:, 1::2] = torch.cos(position_w * div_term_w)
+
+    # Combine: each position gets [pe_h[row], pe_w[col]]
+    for i in range(height):
+        for j in range(width):
+            pe[i * width + j, :d_half] = pe_h[i]
+            pe[i * width + j, d_half:] = pe_w[j]
+
+    return pe.unsqueeze(0)  # (1, H*W, d_model)
+
+
 class TransformerNet(nn.Module):
-    """Transformer encoder-based policy/value network."""
+    """Transformer encoder-based policy/value network with spatial awareness."""
     def __init__(self, game, d_model, num_layers, num_heads, device):
         super().__init__()
         self.device = device
         self.game = game
+        self.row_count = game.row_count
+        self.col_count = game.column_count
         self.token_count = game.row_count * game.column_count
         self.d_model = d_model
 
-        self.token_embed = nn.Linear(3, d_model)
-        self.pos_embed = nn.Parameter(torch.zeros(1, self.token_count, d_model))
-        encoder_layer = nn.TransformerEncoderLayer(d_model=d_model, nhead=num_heads, dim_feedforward=d_model * 4, batch_first=True)
+        # Convolutional patch embedding (maintains some spatial inductive bias)
+        self.patch_embed = nn.Sequential(
+            nn.Conv2d(3, d_model, kernel_size=3, padding=1),
+            nn.BatchNorm2d(d_model),
+            nn.ReLU(),
+        )
+
+        # 2D sinusoidal positional encoding (fixed, not learned from zeros)
+        pos_embed = get_2d_sinusoidal_pos_embed(d_model, game.row_count, game.column_count)
+        self.register_buffer('pos_embed', pos_embed)
+
+        # Transformer encoder
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=num_heads,
+            dim_feedforward=d_model * 4,
+            batch_first=True,
+            norm_first=True,  # Pre-norm for stability
+        )
         self.encoder = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
         self.norm = nn.LayerNorm(d_model)
 
+        # Convolutional policy head (like ResNet)
         self.policy_head = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(d_model * self.token_count, game.action_size)
-        )
-        self.value_head = nn.Sequential(
-            nn.Linear(d_model, d_model),
+            nn.Conv2d(d_model, 32, kernel_size=3, padding=1),
+            nn.BatchNorm2d(32),
             nn.ReLU(),
-            nn.Linear(d_model, 1),
+            nn.Flatten(),
+            nn.Linear(32 * game.row_count * game.column_count, game.action_size)
+        )
+
+        # Convolutional value head (like ResNet)
+        self.value_head = nn.Sequential(
+            nn.Conv2d(d_model, 3, kernel_size=3, padding=1),
+            nn.BatchNorm2d(3),
+            nn.ReLU(),
+            nn.Flatten(),
+            nn.Linear(3 * game.row_count * game.column_count, 1),
             nn.Tanh()
         )
+
         self.to(device)
 
     def forward(self, x):
-        # x: (B, C, H, W)
+        # x: (B, 3, H, W)
         b, c, h, w = x.shape
-        x = x.view(b, c, h * w).permute(0, 2, 1)  # (B, tokens, 3)
-        tokens = self.token_embed(x)  # (B, tokens, d_model)
-        tokens = tokens + self.pos_embed[:, :tokens.size(1), :]
+
+        # Convolutional embedding
+        x = self.patch_embed(x)  # (B, d_model, H, W)
+
+        # Reshape for transformer: (B, H*W, d_model)
+        tokens = x.view(b, self.d_model, h * w).permute(0, 2, 1)
+
+        # Add positional encoding
+        tokens = tokens + self.pos_embed
+
+        # Transformer encoder
         out = self.encoder(tokens)
         out = self.norm(out)
-        pooled = out.mean(dim=1)
-        policy = self.policy_head(out)
-        value = self.value_head(pooled)
+
+        # Reshape back to 2D for conv heads: (B, d_model, H, W)
+        out_2d = out.permute(0, 2, 1).view(b, self.d_model, h, w)
+
+        policy = self.policy_head(out_2d)
+        value = self.value_head(out_2d)
+
         return policy, value
         
         
