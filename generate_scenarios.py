@@ -162,14 +162,22 @@ def generate_connect_four_scenarios():
     - Smaller action space (7 vs 65) - higher search budgets beneficial
     - Shorter games (~25 moves vs ~50) - less memory needed
     - Numba MCTS backend now supported for Connect Four
+
+    Hyperparameters tuned via tune_hyperparams.py:
+    - ResNet: lr=0.001, weight_decay=0.001
+    - Transformer: lr=0.001, weight_decay=0.0001
     """
+    # Architecture-specific hyperparameters (tuned via tune_hyperparams.py)
+    TUNED_HYPERPARAMS = {
+        "resnet": {"learning_rate": 0.001, "weight_decay": 0.0001},
+        "transformer": {"learning_rate": 0.003, "weight_decay": 0.0001},
+    }
+
     base = {
         "game": "connect_four",
-        "num_iterations": 50,  # Fewer iterations (simpler game, faster convergence)
+        "num_iterations": 100,  # Extended training for better convergence
         "num_selfplay_iterations": 512,  # Fewer games per iteration
         "num_parallel_games": 128,  # Smaller batch for 6x7 board
-        "learning_rate": 0.001,
-        "weight_decay": 0.0002,
         "use_amp": True,
         "use_compile": False,
         "cudnn_benchmark": True,
@@ -187,17 +195,19 @@ def generate_connect_four_scenarios():
         "eval_c_puct": 2.0,  # Slightly lower C for smaller action space
     }
 
-    # Smaller networks appropriate for 6x7 board
+    # Smaller networks appropriate for 6x7 board (ordered by size: tiny -> large)
     arch_configs = [
-        # ResNets - smaller than Othello versions
+        # Tiny models (fastest)
         {"name": "c4_res_tiny", "arch": "resnet", "num_res_blocks": 4, "num_hidden_channels": 64, "batch_size": 512},
-        {"name": "c4_res_small", "arch": "resnet", "num_res_blocks": 6, "num_hidden_channels": 96, "batch_size": 512},
-        {"name": "c4_res_medium", "arch": "resnet", "num_res_blocks": 8, "num_hidden_channels": 128, "batch_size": 384},
-        {"name": "c4_res_large", "arch": "resnet", "num_res_blocks": 10, "num_hidden_channels": 160, "batch_size": 320},
-        # Transformers
         {"name": "c4_tr_tiny", "arch": "transformer", "num_transformer_layers": 2, "num_attention_heads": 4, "num_hidden_channels": 64, "batch_size": 512},
+        # Small models
+        {"name": "c4_res_small", "arch": "resnet", "num_res_blocks": 6, "num_hidden_channels": 96, "batch_size": 512},
         {"name": "c4_tr_small", "arch": "transformer", "num_transformer_layers": 3, "num_attention_heads": 4, "num_hidden_channels": 96, "batch_size": 512},
+        # Medium models
+        {"name": "c4_res_medium", "arch": "resnet", "num_res_blocks": 8, "num_hidden_channels": 128, "batch_size": 384},
         {"name": "c4_tr_medium", "arch": "transformer", "num_transformer_layers": 4, "num_attention_heads": 4, "num_hidden_channels": 128, "batch_size": 384},
+        # Large models (slowest)
+        {"name": "c4_res_large", "arch": "resnet", "num_res_blocks": 10, "num_hidden_channels": 160, "batch_size": 320},
     ]
 
     # Higher search budgets than Othello (smaller action space makes deeper search more effective)
@@ -209,6 +219,8 @@ def generate_connect_four_scenarios():
         for s_budget in search_budgets:
             cfg = base.copy()
             cfg.update(arch_cfg)
+            # Apply architecture-specific tuned hyperparameters
+            cfg.update(TUNED_HYPERPARAMS[arch_cfg["arch"]])
             cfg["num_searches"] = s_budget
             cfg["eval_num_searches"] = s_budget
             cfg["mcts_max_batch_size"] = cfg.get("num_parallel_games", base["num_parallel_games"])
@@ -222,6 +234,7 @@ def generate_connect_four_scenarios():
 
     # Long training variant: medium ResNet with high search
     long_cfg = base.copy()
+    long_cfg.update(TUNED_HYPERPARAMS["resnet"])
     long_cfg.update({
         "arch": "resnet",
         "num_res_blocks": 8,
@@ -231,7 +244,7 @@ def generate_connect_four_scenarios():
         "num_attention_heads": 0,
         "num_searches": 256,
         "eval_num_searches": 256,
-        "num_iterations": 100,  # Longer training
+        "num_iterations": 150,  # Extended training
         "num_selfplay_iterations": 768,
         "scenario_id": "c4_res_medium_longtrain_s256",
         "mcts_max_batch_size": base["num_parallel_games"],
@@ -240,6 +253,7 @@ def generate_connect_four_scenarios():
 
     # High search variant: medium Transformer
     high_search_cfg = base.copy()
+    high_search_cfg.update(TUNED_HYPERPARAMS["transformer"])
     high_search_cfg.update({
         "arch": "transformer",
         "num_transformer_layers": 4,
@@ -249,7 +263,6 @@ def generate_connect_four_scenarios():
         "num_res_blocks": 0,
         "num_searches": 512,  # Very high search for ablation
         "eval_num_searches": 512,
-        "num_iterations": 50,
         "scenario_id": "c4_tr_medium_highsearch_s512",
         "mcts_max_batch_size": base["num_parallel_games"],
     })
@@ -258,8 +271,36 @@ def generate_connect_four_scenarios():
     return rows
 
 
-def write_scenarios(output_path: Path, rows: list, sort_by_search: bool = True):
-    """Write scenarios to CSV file."""
+def estimate_runtime(row: dict) -> float:
+    """
+    Estimate relative runtime for a scenario.
+
+    Factors: model size, search budget, iterations, self-play games.
+    Returns a score where higher = slower.
+    """
+    # Model complexity: blocks/layers * channels^2 (channels dominate compute)
+    if row.get("arch") == "transformer":
+        layers = int(row.get("num_transformer_layers", 0))
+        channels = int(row.get("num_hidden_channels", 0))
+        model_size = layers * (channels ** 2)
+    else:  # resnet
+        blocks = int(row.get("num_res_blocks", 0))
+        channels = int(row.get("num_hidden_channels", 0))
+        model_size = blocks * (channels ** 2)
+
+    # Search budget affects self-play time significantly
+    num_searches = int(row.get("num_searches", 1))
+
+    # Training iterations and self-play games
+    num_iterations = int(row.get("num_iterations", 1))
+    num_selfplay = int(row.get("num_selfplay_iterations", 1))
+
+    # Combined runtime estimate
+    return model_size * num_searches * num_iterations * num_selfplay
+
+
+def write_scenarios(output_path: Path, rows: list, sort_by_runtime: bool = True):
+    """Write scenarios to CSV file, optionally sorted by estimated runtime (fastest first)."""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
@@ -269,11 +310,11 @@ def write_scenarios(output_path: Path, rows: list, sort_by_search: bool = True):
 
     print(f"Wrote {len(rows)} scenarios to {output_path}")
 
-    # Reorder by search budget if requested
-    if sort_by_search:
+    # Reorder by estimated runtime if requested (fastest first)
+    if sort_by_runtime:
         with output_path.open("r", newline="") as f:
             reader = csv.DictReader(f)
-            sorted_rows = sorted(reader, key=lambda x: (int(x["num_searches"]), x["scenario_id"]))
+            sorted_rows = sorted(reader, key=lambda x: (estimate_runtime(x), x["scenario_id"]))
 
         with output_path.open("w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
