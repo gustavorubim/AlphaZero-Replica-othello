@@ -29,12 +29,12 @@ graph TD
     end
 
     subgraph "Data & Models"
-        C[Game Checkpoints (*.pt)]
-        D[TensorBoard Logs (runs/)]
+        C["Game Checkpoints (*.pt)"]
+        D["TensorBoard Logs (runs/)"]
     end
 
     subgraph "Learning & Prototyping"
-        E[legacy/*.ipynb]
+        E["legacy/*.ipynb"]
     end
 
     A -- Trains & Saves --> C
