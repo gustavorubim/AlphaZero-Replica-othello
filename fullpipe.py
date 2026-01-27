@@ -1819,8 +1819,10 @@ class AlphaZeroParallel:
         else:
             self.mcts = MCTSParallel(game, args, model)
         self.writer = writer  # TensorBoard SummaryWriter
-        self.use_amp = bool(self.args.get('use_amp', False) and self.model.device.type in ('cuda', 'mps'))
-        self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp and self.model.device.type == 'cuda')
+        # AMP (automatic mixed precision) only reliably works on CUDA. MPS has buggy autocast support
+        # that can cause NaN losses during training, so we disable it on MPS.
+        self.use_amp = bool(self.args.get('use_amp', False) and self.model.device.type == 'cuda')
+        self.scaler = torch.amp.GradScaler('cuda', enabled=self.use_amp)
         self.memory = deque(maxlen=self.args.get('memory_size', 100000))
         self.best_model_state = copy.deepcopy(self.model.state_dict())
         
@@ -1941,10 +1943,13 @@ class AlphaZeroParallel:
         total_value_loss = 0
         num_batches = 0
 
+        # non_blocking=True causes numerical instability on MPS (Apple Silicon GPU).
+        non_blocking = self.model.device.type == 'cuda'
+
         for state, policy_targets, value_targets in loader:
-            state = state.to(self.model.device, non_blocking=True)
-            policy_targets = policy_targets.to(self.model.device, non_blocking=True)
-            value_targets = value_targets.to(self.model.device, non_blocking=True)
+            state = state.to(self.model.device, non_blocking=non_blocking)
+            policy_targets = policy_targets.to(self.model.device, non_blocking=non_blocking)
+            value_targets = value_targets.to(self.model.device, non_blocking=non_blocking)
 
             with torch.amp.autocast(self.model.device.type, enabled=self.use_amp):
                 out_policy, out_value = self.model(state)
@@ -1999,6 +2004,10 @@ class AlphaZeroParallel:
         batch_size = int(self.args['batch_size'])
         device = self.model.device
 
+        # non_blocking=True causes numerical instability on MPS (Apple Silicon GPU).
+        # Only use non_blocking on CUDA where it's properly supported.
+        non_blocking = device.type == 'cuda'
+
         perm = torch.randperm(n)
         total_loss = 0.0
         total_policy_loss = 0.0
@@ -2007,9 +2016,9 @@ class AlphaZeroParallel:
 
         for start in range(0, n, batch_size):
             idx = perm[start:start + batch_size]
-            state = states_cpu.index_select(0, idx).to(device, non_blocking=True)
-            policy_targets = policies_cpu.index_select(0, idx).to(device, non_blocking=True)
-            value_targets = values_cpu.index_select(0, idx).to(device, non_blocking=True)
+            state = states_cpu.index_select(0, idx).to(device, non_blocking=non_blocking)
+            policy_targets = policies_cpu.index_select(0, idx).to(device, non_blocking=non_blocking)
+            value_targets = values_cpu.index_select(0, idx).to(device, non_blocking=non_blocking)
 
             with torch.amp.autocast(device.type, enabled=self.use_amp):
                 out_policy, out_value = self.model(state)
