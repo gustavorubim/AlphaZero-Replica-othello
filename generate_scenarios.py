@@ -211,7 +211,7 @@ def generate_connect_four_scenarios():
     ]
 
     # Higher search budgets than Othello (smaller action space makes deeper search more effective)
-    search_budgets = [32, 128, 256]
+    search_budgets = [2, 8, 16, 32, 128, 256]
 
     rows = []
     # Primary sweep: arch x search
