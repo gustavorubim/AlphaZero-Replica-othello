@@ -1209,6 +1209,8 @@ def phase_plot(args, results_dir: Path):
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Analyze Connect Four models vs optimal play.")
+    parser.add_argument("--preset", type=str, default=None, choices=["fast", "full"],
+                        help="Apply a preset configuration (fast or full)")
     parser.add_argument("--phase", type=str, default="all", choices=["all", "solve", "evaluate", "plot"],
                         help="Phase to run (default: all)")
     parser.add_argument("--csv", type=Path, default=None, help="Scenario CSV file")
@@ -1241,8 +1243,33 @@ def parse_args():
     return parser.parse_args()
 
 
+def apply_preset(args):
+    if args.preset is None:
+        return args
+    if args.preset == "fast":
+        args.positions = 300
+        args.min_ply = 16
+        args.max_ply = 30
+        args.games_vs_opt = 0
+        args.stratified = True
+        args.solver_backend = "numba"
+        args.solver_workers = 1
+        args.max_tt_size = min(args.max_tt_size, 300_000)
+        args.ci_bootstrap = min(args.ci_bootstrap, 300)
+        args.write_per_position = False
+    elif args.preset == "full":
+        args.positions = max(args.positions, 800)
+        args.games_vs_opt = max(args.games_vs_opt, 50)
+        args.stratified = True
+        args.solver_backend = "numba"
+        if args.solver_workers == 0:
+            args.solver_workers = 1
+    return args
+
+
 def main():
     args = parse_args()
+    args = apply_preset(args)
     game = ConnectFour()
     results_dir = args.results_dir
     results_dir.mkdir(parents=True, exist_ok=True)

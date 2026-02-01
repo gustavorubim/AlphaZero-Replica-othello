@@ -235,6 +235,15 @@ python analyze_optimal_connect_four.py --stratified
 # Limit solver memory (default 2M entries)
 python analyze_optimal_connect_four.py --max-tt-size 1000000
 
+# Force solver backend (auto prefers numba if available)
+python analyze_optimal_connect_four.py --solver-backend numba
+
+# Reduce CI bootstrap cost for faster runs
+python analyze_optimal_connect_four.py --ci-bootstrap 300
+
+# Fast preset (midgame-only, no vs-opt, fewer CIs)
+python analyze_optimal_connect_four.py --preset fast
+
 # Force re-solve even if cached solutions exist
 python analyze_optimal_connect_four.py --phase solve --regenerate
 
@@ -275,6 +284,9 @@ solved once and cached to disk, so subsequent model evaluations skip the solver 
 Low-ply positions (near opening) are still expensive; the script solves positions in
 deepest-first order to warm the cache. Use `--vs-opt-start-min-ply` / `--vs-opt-start-max-ply`
 to control vs-optimal game starting depth.
+
+Numba acceleration is auto-selected when available; for best performance use
+`--solver-backend numba` with `--solver-workers 1` to maximize TT reuse.
 
 ## Configuration
 

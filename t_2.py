@@ -762,7 +762,7 @@ def main():
         print("Need at least two checkpoints to run a tournament.")
         return
 
-    device = torch.device("cuda" if torch.cuda.is_available() and args.device == "auto" else args.device)
+    device = resolve_device(args.device)
 
     champion_counts: Dict[str, int] = {e.scenario_id: 0 for e in entries}
     match_win_counts: Dict[str, int] = {e.scenario_id: 0 for e in entries}
