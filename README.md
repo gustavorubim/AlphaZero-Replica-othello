@@ -202,41 +202,79 @@ The application will automatically load the latest appropriate model file from t
 Connect Four is solved, so this repo includes a perfect-play solver and an analysis script to compare
 your models against optimal play for both **move quality** and **outcomes**.
 
-### What it does
-- **Move analysis**: compares each model's chosen move to the optimal move from a solver.
-- **Value analysis**: compares model value head output to the optimal game-theoretic value.
-- **Outcome analysis**: plays sampled midgame positions vs a perfect opponent and reports W/D/L.
-- **Plots**: generates summary PNGs for quick comparison across models.
+The script supports three independent phases to avoid redundant work:
 
-### Run the analysis
+| Phase | What it does | When to run |
+|-------|-------------|-------------|
+| `solve` | Samples board positions and solves them with the perfect-play solver. Saves results to `solved_positions.npz`. | Once (expensive) |
+| `evaluate` | Loads cached solutions, runs model inference, computes metrics, writes `summary.csv`. | Per model set (cheap) |
+| `plot` | Reads CSVs and generates all plots. | Anytime (instant) |
+
+### Quick start
 ```bash
+# Run everything (solve → evaluate → plot) in one go
 python analyze_optimal_connect_four.py --csv scenarios_connect_four.csv --outputs-dir outputs
+
+# Or run phases separately for efficiency:
+python analyze_optimal_connect_four.py --phase solve --stratified --positions 500
+python analyze_optimal_connect_four.py --phase evaluate --csv scenarios_connect_four.csv --write-per-position
+python analyze_optimal_connect_four.py --phase plot
 ```
 
-Common options:
+### Common options
 ```bash
-# Use MCTS for the model's move choice
+# Use MCTS for the model's move choice instead of raw policy
 python analyze_optimal_connect_four.py --move-source mcts --mcts-searches 200
 
-# Save per-position diagnostics and histograms
+# Save per-position diagnostics (needed for regret-by-ply and calibration plots)
 python analyze_optimal_connect_four.py --write-per-position
 
-# Use more CPU cores for the solver and larger GPU batches
-python analyze_optimal_connect_four.py --solver-workers 8 --batch-size 256
+# Stratified sampling for balanced ply coverage
+python analyze_optimal_connect_four.py --stratified
+
+# Limit solver memory (default 2M entries)
+python analyze_optimal_connect_four.py --max-tt-size 1000000
+
+# Force re-solve even if cached solutions exist
+python analyze_optimal_connect_four.py --phase solve --regenerate
 
 # Evaluate from the opening (slow)
 python analyze_optimal_connect_four.py --vs-opt-start-min-ply 0 --vs-opt-start-max-ply 0
 ```
 
+### Metrics
+The script computes per-scenario metrics with confidence intervals:
+
+| Metric | Description |
+|--------|-------------|
+| `top1_acc` | Fraction of positions where model picks an optimal move |
+| `top3_acc` | Fraction where an optimal move is in model's top-3 |
+| `avg_optimal_prob` | Mean policy mass on optimal moves |
+| `avg_policy_entropy` | Mean Shannon entropy of policy distribution |
+| `avg_regret` | Mean game-theoretic value lost per move |
+| `regret_ply_early/mid/late` | Regret broken down by game phase |
+| `value_mae` | Mean absolute error of value head vs optimal |
+| `value_sign_acc` | Fraction with correct value sign |
+| `vs_opt_score` | Win rate against optimal opponent |
+
 ### Outputs
-- `analysis/optimal_connect_four/summary.csv`
+- `analysis/optimal_connect_four/solved_positions.npz` — cached solver results (reusable)
+- `analysis/optimal_connect_four/summary.csv` — aggregate metrics with confidence intervals
 - `analysis/optimal_connect_four/per_position.csv` (when `--write-per-position`)
-- `analysis/optimal_connect_four/plot_*.png`
+- **Plots** (all in `analysis/optimal_connect_four/`):
+  - `plot_heatmap_*.png` — network size × search budget heatmaps
+  - `plot_scaling_law.png` — compute proxy vs accuracy/score
+  - `plot_regret_by_ply.png` — regret curves faceted by model size
+  - `plot_value_calibration.png` — predicted vs optimal value scatter
+  - `plot_grouped_*.png` — grouped bar charts with error bars
+  - `plot_vs_opt_wdl.png` — W/D/L stacked bars by model size
 
 ### Notes on speed
-Perfect-play solving is expensive near the opening. The script defaults to **midgame starting
-positions** for the vs-optimal results. Use `--vs-opt-start-min-ply` / `--vs-opt-start-max-ply`
-if you want full opening-to-end games (expect it to be slower).
+The solver caches results in a bounded transposition table (default 2M entries). Positions are
+solved once and cached to disk, so subsequent model evaluations skip the solver entirely.
+Low-ply positions (near opening) are still expensive; the script solves positions in
+deepest-first order to warm the cache. Use `--vs-opt-start-min-ply` / `--vs-opt-start-max-ply`
+to control vs-optimal game starting depth.
 
 ## Configuration
 
