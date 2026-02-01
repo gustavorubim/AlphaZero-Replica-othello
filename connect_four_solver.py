@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Dict, List, Tuple
+import itertools
 import time
 
 import numpy as np
@@ -430,9 +431,10 @@ class ConnectFourSolver:
 
     def _maybe_evict(self) -> None:
         if len(self._tt) > self._max_tt_size:
-            keys = list(self._tt.keys())
-            n_remove = len(keys) // 4
-            for k in keys[:n_remove]:
+            # Avoid materializing all keys to reduce memory spikes.
+            n_remove = len(self._tt) // 4
+            keys = list(itertools.islice(self._tt.keys(), n_remove))
+            for k in keys:
                 del self._tt[k]
 
     def can_play(self, mask: int, col: int) -> bool:

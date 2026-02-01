@@ -98,6 +98,17 @@ def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
     return entries
 
 
+def resolve_device(device_str: str) -> torch.device:
+    if device_str == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device_str == "cuda":
+        if not torch.cuda.is_available():
+            print("[warn] CUDA requested but not available; falling back to CPU.")
+            return torch.device("cpu")
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
 def build_model(game, entry: ModelEntry, device: torch.device):
     state_dict = torch.load(entry.checkpoint, map_location=device)
 
@@ -524,7 +535,7 @@ def update_elo(elo_a: float, elo_b: float, result: float, k: float = 32.0) -> Tu
 
 
 def run_tournament(entries: List[ModelEntry], args) -> Tuple[List[Dict[str, str]], Dict[str, float], List[Dict[str, float]], Dict[int, Dict[str, float]]]:
-    device = torch.device("cuda" if torch.cuda.is_available() and args.device == "auto" else args.device)
+    device = resolve_device(args.device)
     # Select game based on --game argument
     if args.game == "connect_four":
         game = ConnectFour()

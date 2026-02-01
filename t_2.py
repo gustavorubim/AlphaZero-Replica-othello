@@ -105,6 +105,17 @@ def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
     return entries
 
 
+def resolve_device(device_str: str) -> torch.device:
+    if device_str == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device_str == "cuda":
+        if not torch.cuda.is_available():
+            print("[warn] CUDA requested but not available; falling back to CPU.")
+            return torch.device("cpu")
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
 def infer_resnet_params(sd, entry: ModelEntry):
     hidden = sd.get("startBlock.0.weight", None)
     hidden_channels = hidden.shape[0] if hidden is not None else entry.num_hidden_channels

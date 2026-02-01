@@ -34,7 +34,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from fullpipe import ConnectFour, ResNet, ConvNet, TransformerNet, MCTS
-from connect_four_solver import ConnectFourSolver, board_to_bitboards
+from connect_four_solver import ConnectFourSolver, board_to_bitboards, NUMBA_AVAILABLE
 
 try:
     from tqdm import tqdm
@@ -82,6 +82,32 @@ def _to_float(val, default):
         return default
 
 
+def resolve_device(device_str: str) -> torch.device:
+    if device_str == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device_str == "cuda":
+        if not torch.cuda.is_available():
+            print("[warn] CUDA requested but not available; falling back to CPU.")
+            return torch.device("cpu")
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def resolve_solver_backend(backend: str) -> Tuple[bool, str]:
+    backend = backend.lower()
+    if backend not in ("auto", "numba", "python"):
+        return (NUMBA_AVAILABLE, "auto")
+    if backend == "python":
+        return (False, "python")
+    if backend == "numba":
+        if not NUMBA_AVAILABLE:
+            print("[warn] Numba requested but not available; falling back to Python solver.")
+            return (False, "python")
+        return (True, "numba")
+    # auto
+    return (NUMBA_AVAILABLE, "numba" if NUMBA_AVAILABLE else "python")
+
+
 def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
     entries: List[ModelEntry] = []
     with csv_path.open("r", newline="") as f:
@@ -117,7 +143,10 @@ def load_scenarios(csv_path: Path, outputs_root: Path) -> List[ModelEntry]:
 
 
 def build_model(game, entry: ModelEntry, device: torch.device):
-    state_dict = torch.load(entry.checkpoint, map_location=device, weights_only=True)
+    try:
+        state_dict = torch.load(entry.checkpoint, map_location=device, weights_only=True)
+    except TypeError:
+        state_dict = torch.load(entry.checkpoint, map_location=device)
 
     def infer_resnet_params(sd):
         hidden = sd.get("startBlock.0.weight", None)
@@ -249,7 +278,8 @@ def sample_positions_stratified(game: ConnectFour, num_positions: int, min_ply: 
     for i in range(num_strata):
         lo, hi = int(boundaries[i]), int(boundaries[i + 1])
         n = per_stratum + (1 if i < remainder else 0)
-        positions.extend(sample_positions(game, n, lo, hi, seed + i + 1))
+        child_seed = 0 if seed == 0 else seed + i + 1
+        positions.extend(sample_positions(game, n, lo, hi, child_seed))
     return positions
 
 
@@ -265,7 +295,7 @@ def model_policy_and_value_batch(
 ) -> Tuple[List[np.ndarray], List[float]]:
     neutral_states = [game.change_perspective(s, p) for s, p in zip(states, players)]
     encoded = np.stack([game.get_encoded_state(s) for s in neutral_states]).astype(np.float32, copy=False)
-    with torch.no_grad():
+    with torch.inference_mode():
         tensor = torch.tensor(encoded, device=model.device)
         policy_logits, values = model(tensor)
     policy_probs = torch.softmax(policy_logits, dim=1).cpu().numpy()
@@ -287,7 +317,7 @@ def select_model_move(
     mcts: MCTS | None,
 ) -> Tuple[int, np.ndarray, float]:
     neutral = game.change_perspective(state, player)
-    with torch.no_grad():
+    with torch.inference_mode():
         encoded = torch.tensor(game.get_encoded_state(neutral), dtype=torch.float32, device=model.device).unsqueeze(0)
         policy_logits, value = model(encoded)
     policy_probs = torch.softmax(policy_logits, dim=1).squeeze(0).cpu().numpy()
@@ -334,10 +364,10 @@ def bootstrap_ci(values: np.ndarray, n_bootstrap: int = 1000, ci: float = 0.95, 
 _WORKER_SOLVER: Optional[ConnectFourSolver] = None
 
 
-def _init_worker(max_tt_size: int) -> None:
+def _init_worker(max_tt_size: int, use_numba: bool) -> None:
     """Initializer for each multiprocessing worker — creates a bounded solver."""
     global _WORKER_SOLVER
-    _WORKER_SOLVER = ConnectFourSolver(max_tt_size=max_tt_size)
+    _WORKER_SOLVER = ConnectFourSolver(max_tt_size=max_tt_size, use_numba=use_numba)
 
 
 def _solve_one(args_tuple: Tuple[np.ndarray, int, int]) -> Tuple[int, Dict[int, int], List[int], int]:
@@ -359,6 +389,10 @@ def phase_solve(args, game: ConnectFour, results_dir: Path) -> Path:
         print(f"Using cached solutions from {cache_path}")
         return cache_path
 
+    use_numba, backend_name = resolve_solver_backend(args.solver_backend)
+    if args.min_ply <= 12:
+        print("[warn] Solving near the opening can be extremely slow. Consider --min-ply >= 14 for faster runs.")
+
     print(f"Sampling {args.positions} analysis positions (ply {args.min_ply}-{args.max_ply})...")
     if args.stratified:
         positions = sample_positions_stratified(game, args.positions, args.min_ply, args.max_ply, args.seed)
@@ -377,7 +411,13 @@ def phase_solve(args, game: ConnectFour, results_dir: Path) -> Path:
 
     n_workers = args.solver_workers
     if n_workers == 0:
-        n_workers = max(1, (os.cpu_count() or 2) - 1)
+        if use_numba:
+            n_workers = 1
+            print("[info] Using 1 solver worker for numba backend (best cache reuse).")
+        else:
+            n_workers = max(1, (os.cpu_count() or 2) - 1)
+    if use_numba and n_workers > 1:
+        print("[warn] Numba with multiple workers recompiles per process and duplicates TT; may be slower.")
 
     states = []
     players_list = []
@@ -388,7 +428,7 @@ def phase_solve(args, game: ConnectFour, results_dir: Path) -> Path:
 
     if n_workers > 1:
         print(f"Solving {len(sorted_positions)} positions with {n_workers} workers (bounded TT={args.max_tt_size} per worker)...")
-        with mp.Pool(processes=n_workers, initializer=_init_worker, initargs=(args.max_tt_size,)) as pool:
+        with mp.Pool(processes=n_workers, initializer=_init_worker, initargs=(args.max_tt_size, use_numba)) as pool:
             results_iter = pool.imap(_solve_one, sorted_positions, chunksize=max(1, len(sorted_positions) // (n_workers * 4)))
             for i, (ply, mv, best, opt_val) in enumerate(tqdm(results_iter, total=len(sorted_positions), desc="Solving")):
                 state, player, _ = sorted_positions[i]
@@ -399,7 +439,7 @@ def phase_solve(args, game: ConnectFour, results_dir: Path) -> Path:
                 move_values_list.append(mv)
                 best_moves_list.append(best)
     else:
-        solver = ConnectFourSolver(max_tt_size=args.max_tt_size)
+        solver = ConnectFourSolver(max_tt_size=args.max_tt_size, use_numba=use_numba)
         print(f"Solving {len(sorted_positions)} positions (single solver, sorted by ply desc)...")
         for state, player, ply in tqdm(sorted_positions, desc="Solving"):
             position, mask = board_to_bitboards(state, player)
@@ -413,7 +453,8 @@ def phase_solve(args, game: ConnectFour, results_dir: Path) -> Path:
             optimal_values.append(opt_val)
             move_values_list.append(mv)
             best_moves_list.append(best)
-        print(f"Solver TT size: {len(solver._tt)}")
+        if hasattr(solver, "_tt"):
+            print(f"Solver TT size: {len(solver._tt)}")
 
     # Save vs-optimal start positions (states only; solving happens at game-time)
     vs_opt_states = [s for s, _p, _ply in vs_opt_positions]
@@ -421,6 +462,19 @@ def phase_solve(args, game: ConnectFour, results_dir: Path) -> Path:
     vs_opt_plys = [ply for _s, _p, ply in vs_opt_positions]
 
     results_dir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "positions": int(args.positions),
+        "min_ply": int(args.min_ply),
+        "max_ply": int(args.max_ply),
+        "stratified": bool(args.stratified),
+        "seed": int(args.seed),
+        "games_vs_opt": int(args.games_vs_opt),
+        "vs_opt_start_min_ply": int(args.vs_opt_start_min_ply),
+        "vs_opt_start_max_ply": int(args.vs_opt_start_max_ply),
+        "solver_backend": backend_name,
+        "max_tt_size": int(args.max_tt_size),
+    }
+
     np.savez_compressed(
         str(cache_path),
         states=np.array(states),
@@ -432,6 +486,7 @@ def phase_solve(args, game: ConnectFour, results_dir: Path) -> Path:
         vs_opt_states=np.array(vs_opt_states) if vs_opt_states else np.zeros((0, 6, 7), dtype=np.int8),
         vs_opt_players=np.array(vs_opt_players),
         vs_opt_plys=np.array(vs_opt_plys),
+        meta_json=json.dumps(meta),
     )
     print(f"Saved {len(states)} solved positions + {len(vs_opt_states)} vs-opt starts to {cache_path}")
     return cache_path
@@ -449,7 +504,13 @@ def load_solved(cache_path: Path):
     vs_opt_states = data["vs_opt_states"]
     vs_opt_players = data["vs_opt_players"]
     vs_opt_plys = data["vs_opt_plys"] if "vs_opt_plys" in data else np.zeros(len(vs_opt_players))
-    return states, players, plys, optimal_values, move_values_list, best_moves_list, vs_opt_states, vs_opt_players, vs_opt_plys
+    meta = None
+    if "meta_json" in data:
+        try:
+            meta = json.loads(str(data["meta_json"]))
+        except Exception:
+            meta = None
+    return states, players, plys, optimal_values, move_values_list, best_moves_list, vs_opt_states, vs_opt_players, vs_opt_plys, meta
 
 
 # ---------------------------------------------------------------------------
@@ -497,11 +558,11 @@ def phase_evaluate(args, game: ConnectFour, results_dir: Path, cache_path: Path)
         print("No checkpoints found. Check --csv and --outputs-dir.")
         return
 
-    device = torch.device("cuda" if torch.cuda.is_available() and args.device == "auto" else args.device)
+    device = resolve_device(args.device)
 
     # Load cached solutions
     (states, players_arr, plys, optimal_values, move_values_list,
-     best_moves_list, vs_opt_states, vs_opt_players, _vs_opt_plys) = load_solved(cache_path)
+     best_moves_list, vs_opt_states, vs_opt_players, _vs_opt_plys, meta) = load_solved(cache_path)
 
     players = players_arr.tolist()
     states_list = [states[i] for i in range(len(states))]
@@ -509,7 +570,26 @@ def phase_evaluate(args, game: ConnectFour, results_dir: Path, cache_path: Path)
     optimal_values_list = optimal_values.tolist()
 
     # Prepare vs-optimal start positions
-    vs_opt_starts = [(vs_opt_states[i], int(vs_opt_players[i])) for i in range(len(vs_opt_players))]
+    cached_vs_opt = len(vs_opt_players)
+    if meta:
+        if int(meta.get("games_vs_opt", cached_vs_opt)) != int(args.games_vs_opt):
+            print("[warn] Cached vs-opt starts were generated with a different --games-vs-opt.")
+        if int(meta.get("vs_opt_start_min_ply", args.vs_opt_start_min_ply)) != int(args.vs_opt_start_min_ply) or \
+           int(meta.get("vs_opt_start_max_ply", args.vs_opt_start_max_ply)) != int(args.vs_opt_start_max_ply):
+            print("[warn] Cached vs-opt starts were generated with different ply bounds.")
+
+    if args.games_vs_opt <= 0:
+        vs_opt_starts = []
+    elif cached_vs_opt == 0:
+        print("[warn] Cached solver file has 0 vs-opt starts. Re-run --phase solve with --games-vs-opt > 0.")
+        vs_opt_starts = []
+    else:
+        if args.games_vs_opt < cached_vs_opt:
+            vs_opt_starts = [(vs_opt_states[i], int(vs_opt_players[i])) for i in range(args.games_vs_opt)]
+        else:
+            if args.games_vs_opt > cached_vs_opt:
+                print(f"[warn] Requested {args.games_vs_opt} vs-opt games but cache has {cached_vs_opt}. Using cached.")
+            vs_opt_starts = [(vs_opt_states[i], int(vs_opt_players[i])) for i in range(cached_vs_opt)]
 
     # Open per-position CSV for streaming
     per_pos_writer = None
@@ -541,7 +621,8 @@ def phase_evaluate(args, game: ConnectFour, results_dir: Path, cache_path: Path)
     ]
     summary_rows: List[Dict[str, str]] = []
 
-    solver = ConnectFourSolver(max_tt_size=args.max_tt_size)
+    use_numba, _backend_name = resolve_solver_backend(args.solver_backend)
+    solver = ConnectFourSolver(max_tt_size=args.max_tt_size, use_numba=use_numba)
 
     for entry in entries:
         print(f"Evaluating {entry.scenario_id} ({entry.checkpoint.name})...")
@@ -664,8 +745,8 @@ def phase_evaluate(args, game: ConnectFour, results_dir: Path, cache_path: Path)
         # Confidence intervals
         _, top1_lo, top1_hi = wilson_ci(correct_top1, n)
         _, vsign_lo, vsign_hi = wilson_ci(value_sign_correct, n)
-        regret_lo, regret_hi = bootstrap_ci(regret_arr)
-        mae_lo, mae_hi = bootstrap_ci(value_err_arr)
+        regret_lo, regret_hi = bootstrap_ci(regret_arr, n_bootstrap=args.ci_bootstrap, seed=args.seed or 42)
+        mae_lo, mae_hi = bootstrap_ci(value_err_arr, n_bootstrap=args.ci_bootstrap, seed=(args.seed or 42) + 1)
 
         # Vs-optimal games
         wins, draws, losses = 0, 0, 0
@@ -673,7 +754,11 @@ def phase_evaluate(args, game: ConnectFour, results_dir: Path, cache_path: Path)
             wins, draws, losses = play_vs_optimal(game, model, solver, args.move_source, mcts, vs_opt_starts)
         total_games = wins + draws + losses
         score = (wins + 0.5 * draws) / total_games if total_games else 0.0
-        _, vs_lo, vs_hi = wilson_ci(int(wins + 0.5 * draws + 0.5), total_games) if total_games else (0, 0, 0)
+        if total_games:
+            outcomes = np.array([1.0] * wins + [0.5] * draws + [0.0] * losses, dtype=np.float32)
+            vs_lo, vs_hi = bootstrap_ci(outcomes, n_bootstrap=args.ci_bootstrap, seed=(args.seed or 42) + 2)
+        else:
+            vs_lo, vs_hi = 0.0, 0.0
 
         summary_rows.append({
             "scenario_id": entry.scenario_id,
@@ -681,7 +766,7 @@ def phase_evaluate(args, game: ConnectFour, results_dir: Path, cache_path: Path)
             "arch": entry.arch,
             "num_res_blocks": str(entry.num_res_blocks),
             "num_hidden_channels": str(entry.num_hidden_channels),
-            "eval_num_searches": str(entry.eval_num_searches),
+            "eval_num_searches": str(eval_num_searches),
             "param_count": str(param_count),
             "positions": str(n),
             "move_source": args.move_source,
@@ -1147,7 +1232,10 @@ def parse_args():
     parser.add_argument("--write-per-position", action="store_true", help="Write per-position CSV")
     parser.add_argument("--batch-size", type=int, default=128, help="Batch size for inference")
     parser.add_argument("--max-tt-size", type=int, default=2_000_000, help="Max transposition table entries")
-    parser.add_argument("--solver-workers", type=int, default=0, help="Parallel solver workers (0=auto, 1=single-threaded)")
+    parser.add_argument("--solver-workers", type=int, default=0, help="Parallel solver workers (0=auto)")
+    parser.add_argument("--solver-backend", type=str, default="auto", choices=["auto", "numba", "python"],
+                        help="Solver backend (auto picks numba if available)")
+    parser.add_argument("--ci-bootstrap", type=int, default=1000, help="Bootstrap resamples for CI estimates")
     parser.add_argument("--solved-cache", type=Path, default=None, help="Path to solved positions cache")
     parser.add_argument("--regenerate", action="store_true", help="Force re-solve even if cache exists")
     return parser.parse_args()
