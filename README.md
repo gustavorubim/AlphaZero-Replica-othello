@@ -197,6 +197,47 @@ Once you have a trained model checkpoint (`.pt` file), you can play against it u
 
 The application will automatically load the latest appropriate model file from the root directory.
 
+## Optimal Connect Four Analysis
+
+Connect Four is solved, so this repo includes a perfect-play solver and an analysis script to compare
+your models against optimal play for both **move quality** and **outcomes**.
+
+### What it does
+- **Move analysis**: compares each model's chosen move to the optimal move from a solver.
+- **Value analysis**: compares model value head output to the optimal game-theoretic value.
+- **Outcome analysis**: plays sampled midgame positions vs a perfect opponent and reports W/D/L.
+- **Plots**: generates summary PNGs for quick comparison across models.
+
+### Run the analysis
+```bash
+python analyze_optimal_connect_four.py --csv scenarios_connect_four.csv --outputs-dir outputs
+```
+
+Common options:
+```bash
+# Use MCTS for the model's move choice
+python analyze_optimal_connect_four.py --move-source mcts --mcts-searches 200
+
+# Save per-position diagnostics and histograms
+python analyze_optimal_connect_four.py --write-per-position
+
+# Use more CPU cores for the solver and larger GPU batches
+python analyze_optimal_connect_four.py --solver-workers 8 --batch-size 256
+
+# Evaluate from the opening (slow)
+python analyze_optimal_connect_four.py --vs-opt-start-min-ply 0 --vs-opt-start-max-ply 0
+```
+
+### Outputs
+- `analysis/optimal_connect_four/summary.csv`
+- `analysis/optimal_connect_four/per_position.csv` (when `--write-per-position`)
+- `analysis/optimal_connect_four/plot_*.png`
+
+### Notes on speed
+Perfect-play solving is expensive near the opening. The script defaults to **midgame starting
+positions** for the vs-optimal results. Use `--vs-opt-start-min-ply` / `--vs-opt-start-max-ply`
+if you want full opening-to-end games (expect it to be slower).
+
 ## Configuration
 
 The training pipeline uses `config.json` for default settings with command-line overrides via argparse.
@@ -345,3 +386,27 @@ This implementation is based on the concepts and code from the following tutoria
 -   **Paper Walkthrough**: https://youtu.be/0slFo1rV0EM
 -   **MCTS Explained**: https://youtu.be/UXW2yZndl7U
 -   **AlphaZero Explained**: https://youtu.be/62nq4Zsn8vc
+
+## Optimal Connect Four Analysis (How To Run)
+
+Run the optimal-play analysis with plots:
+```bash
+python analyze_optimal_connect_four.py --csv scenarios_connect_four.csv --outputs-dir outputs
+```
+
+Common options:
+```bash
+# Faster on your machine (GPU batching + multicore solver)
+python analyze_optimal_connect_four.py --batch-size 256 --solver-workers 16
+
+# Save per-position CSV + hist plots
+python analyze_optimal_connect_four.py --write-per-position
+
+# Evaluate from the opening (slow)
+python analyze_optimal_connect_four.py --vs-opt-start-min-ply 0 --vs-opt-start-max-ply 0
+```
+
+Outputs:
+- `analysis/optimal_connect_four/summary.csv`
+- `analysis/optimal_connect_four/per_position.csv` (when `--write-per-position`)
+- `analysis/optimal_connect_four/plot_*.png`

@@ -13,9 +13,13 @@ import csv
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
+import multiprocessing as mp
 
 import numpy as np
 import torch
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 from fullpipe import ConnectFour, ResNet, ConvNet, TransformerNet, MCTS
 from connect_four_solver import ConnectFourSolver, board_to_bitboards
@@ -229,6 +233,27 @@ def model_policy_and_value(game: ConnectFour, model, state: np.ndarray, player: 
     return policy_probs, float(value.item())
 
 
+def model_policy_and_value_batch(
+    game: ConnectFour,
+    model,
+    states: List[np.ndarray],
+    players: List[int],
+) -> Tuple[List[np.ndarray], List[float]]:
+    neutral_states = [game.change_perspective(s, p) for s, p in zip(states, players)]
+    encoded = np.stack([game.get_encoded_state(s) for s in neutral_states]).astype(np.float32, copy=False)
+    with torch.no_grad():
+        tensor = torch.tensor(encoded, device=model.device)
+        policy_logits, values = model(tensor)
+    policy_probs = torch.softmax(policy_logits, dim=1).cpu().numpy()
+    values = values.squeeze(1).cpu().numpy()
+
+    probs_list: List[np.ndarray] = []
+    for idx, state in enumerate(states):
+        valid = game.get_valid_moves(state)
+        probs_list.append(mask_and_normalize(policy_probs[idx], valid))
+    return probs_list, values.tolist()
+
+
 def select_model_move(
     game: ConnectFour,
     model,
@@ -300,7 +325,140 @@ def parse_args():
     parser.add_argument("--use-amp", action="store_true", help="Enable autocast AMP for eval on cuda/mps")
     parser.add_argument("--seed", type=int, default=0, help="RNG seed (0 = random)")
     parser.add_argument("--write-per-position", action="store_true", help="Write per-position diagnostics CSV")
+    parser.add_argument("--batch-size", type=int, default=128, help="Batch size for policy/value inference")
+    parser.add_argument("--solver-workers", type=int, default=0, help="Parallel solver workers (0 = auto, 1 = off)")
     return parser.parse_args()
+
+
+_SOLVER = None
+
+
+def _init_solver():
+    global _SOLVER
+    _SOLVER = ConnectFourSolver()
+
+
+def _solver_task(args):
+    state, player, move, need_best_moves = args
+    solver = _SOLVER if _SOLVER is not None else ConnectFourSolver()
+    position, mask = board_to_bitboards(state, player)
+    optimal_value = solver.solve_value(position, mask)
+    chosen_value = solver.move_value(position, mask, move)
+    if chosen_value is None:
+        chosen_value = -1
+    best_moves: List[int] = []
+    if need_best_moves:
+        result = solver.solve_state(state, player)
+        best_moves = result.best_moves
+    return optimal_value, chosen_value, best_moves
+
+
+def write_plots(summary_rows: List[Dict[str, str]], per_position_rows: List[Dict[str, str]], out_dir: Path) -> None:
+    if not summary_rows:
+        return
+
+    labels = [row["scenario_id"] for row in summary_rows]
+    top1 = np.array([float(row["top1_acc"]) for row in summary_rows])
+    value_mae = np.array([float(row["value_mae"]) for row in summary_rows])
+    avg_regret = np.array([float(row["avg_regret"]) for row in summary_rows])
+    vs_opt = np.array([float(row["vs_opt_score"]) for row in summary_rows])
+    wins = np.array([float(row["vs_opt_wins"]) for row in summary_rows])
+    draws = np.array([float(row["vs_opt_draws"]) for row in summary_rows])
+    losses = np.array([float(row["vs_opt_losses"]) for row in summary_rows])
+    total_games = wins + draws + losses
+
+    x = np.arange(len(labels))
+    fig, ax = plt.subplots(figsize=(max(6, len(labels) * 0.6), 4))
+    ax.bar(x, top1, color="#4C78A8")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=30, ha="right")
+    ax.set_ylim(0, 1.0)
+    ax.set_ylabel("Top-1 optimal move accuracy")
+    ax.set_title("Move optimality by model")
+    fig.tight_layout()
+    fig.savefig(out_dir / "plot_move_accuracy.png", dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(max(6, len(labels) * 0.6), 4))
+    ax.bar(x, avg_regret, color="#F58518")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=30, ha="right")
+    ax.set_ylabel("Average regret")
+    ax.set_title("Average regret vs optimal")
+    fig.tight_layout()
+    fig.savefig(out_dir / "plot_avg_regret.png", dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(max(6, len(labels) * 0.6), 4))
+    ax.bar(x, value_mae, color="#54A24B")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=30, ha="right")
+    ax.set_ylabel("Value MAE")
+    ax.set_title("Value head error vs optimal")
+    fig.tight_layout()
+    fig.savefig(out_dir / "plot_value_mae.png", dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(max(6, len(labels) * 0.6), 4))
+    ax.bar(x, vs_opt, color="#B279A2")
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, rotation=30, ha="right")
+    ax.set_ylabel("Score vs optimal")
+    ax.set_title("Outcome score vs optimal")
+    fig.tight_layout()
+    fig.savefig(out_dir / "plot_vs_opt_score.png", dpi=150)
+    plt.close(fig)
+
+    if np.any(total_games > 0):
+        win_rate = np.divide(wins, total_games, out=np.zeros_like(wins), where=total_games > 0)
+        draw_rate = np.divide(draws, total_games, out=np.zeros_like(draws), where=total_games > 0)
+        loss_rate = np.divide(losses, total_games, out=np.zeros_like(losses), where=total_games > 0)
+        fig, ax = plt.subplots(figsize=(max(6, len(labels) * 0.6), 4))
+        ax.bar(x, win_rate, color="#4C78A8", label="win")
+        ax.bar(x, draw_rate, bottom=win_rate, color="#9C755F", label="draw")
+        ax.bar(x, loss_rate, bottom=win_rate + draw_rate, color="#E45756", label="loss")
+        ax.set_xticks(x)
+        ax.set_xticklabels(labels, rotation=30, ha="right")
+        ax.set_ylim(0, 1.0)
+        ax.set_ylabel("Rate")
+        ax.set_title("W/D/L vs optimal")
+        ax.legend(frameon=False)
+        fig.tight_layout()
+        fig.savefig(out_dir / "plot_vs_opt_wdl.png", dpi=150)
+        plt.close(fig)
+
+    if per_position_rows:
+        regrets = np.array([float(r["regret"]) for r in per_position_rows])
+        value_err = np.array([abs(float(r["model_value"]) - float(r["optimal_value"])) for r in per_position_rows])
+
+        fig, ax = plt.subplots(figsize=(5, 4))
+        ax.hist(regrets, bins=30, color="#F58518", alpha=0.8)
+        ax.set_title("Regret distribution (per-position)")
+        ax.set_xlabel("Regret")
+        ax.set_ylabel("Count")
+        fig.tight_layout()
+        fig.savefig(out_dir / "plot_regret_hist.png", dpi=150)
+        plt.close(fig)
+
+        fig, ax = plt.subplots(figsize=(5, 4))
+        ax.hist(value_err, bins=30, color="#54A24B", alpha=0.8)
+        ax.set_title("Value error distribution (per-position)")
+        ax.set_xlabel("|value - optimal|")
+        ax.set_ylabel("Count")
+        fig.tight_layout()
+        fig.savefig(out_dir / "plot_value_error_hist.png", dpi=150)
+        plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(5, 4))
+    ax.scatter(top1, vs_opt, color="#4C78A8")
+    for i, label in enumerate(labels):
+        ax.annotate(label, (top1[i], vs_opt[i]), fontsize=8, xytext=(3, 3), textcoords="offset points")
+    ax.set_xlabel("Top-1 optimal move accuracy")
+    ax.set_ylabel("Score vs optimal")
+    ax.set_title("Move accuracy vs outcome score")
+    fig.tight_layout()
+    fig.savefig(out_dir / "plot_accuracy_vs_score.png", dpi=150)
+    plt.close(fig)
 
 
 def main():
@@ -358,13 +516,47 @@ def main():
         value_sign_correct = 0
         evaluated = 0
 
-        for idx, (state, player, ply) in enumerate(positions):
-            position, mask = board_to_bitboards(state, player)
-            optimal_value = solver.solve_value(position, mask)
-            move, move_probs, model_value = select_model_move(game, model, state, player, args.move_source, mcts)
-            chosen_value = solver.move_value(position, mask, move)
-            if chosen_value is None:
-                chosen_value = -1
+        states = [s for s, _p, _ply in positions]
+        players = [p for _s, p, _ply in positions]
+        plys = [ply for _s, _p, ply in positions]
+
+        move_probs_list: List[np.ndarray] = []
+        model_values_list: List[float] = []
+        moves_list: List[int] = []
+
+        if args.move_source == "policy":
+            batch_size = max(1, int(args.batch_size))
+            for start in range(0, len(states), batch_size):
+                chunk_states = states[start:start + batch_size]
+                chunk_players = players[start:start + batch_size]
+                probs, values = model_policy_and_value_batch(game, model, chunk_states, chunk_players)
+                for idx, probs_i in enumerate(probs):
+                    move = int(np.argmax(probs_i))
+                    move_probs_list.append(probs_i)
+                    model_values_list.append(float(values[idx]))
+                    moves_list.append(move)
+        else:
+            for state, player in zip(states, players):
+                move, move_probs, model_value = select_model_move(game, model, state, player, args.move_source, mcts)
+                move_probs_list.append(move_probs)
+                model_values_list.append(float(model_value))
+                moves_list.append(move)
+
+        need_best_moves = bool(args.write_per_position)
+        tasks = [(states[i], players[i], moves_list[i], need_best_moves) for i in range(len(states))]
+        solver_workers = int(args.solver_workers)
+        if solver_workers == 0:
+            solver_workers = max(1, (mp.cpu_count() or 2) - 1)
+
+        if solver_workers > 1:
+            with mp.Pool(processes=solver_workers, initializer=_init_solver) as pool:
+                solver_results = pool.map(_solver_task, tasks)
+        else:
+            solver_results = [_solver_task(t) for t in tasks]
+
+        for idx, (optimal_value, chosen_value, best_moves) in enumerate(solver_results):
+            move_probs = move_probs_list[idx]
+            model_value = model_values_list[idx]
             regret = float(optimal_value - chosen_value)
 
             correct_moves += 1 if chosen_value == optimal_value else 0
@@ -376,24 +568,22 @@ def main():
             evaluated += 1
 
             if args.write_per_position:
-                solve_result = solver.solve_state(state, player)
-                best_moves = solve_result.best_moves
                 optimal_prob = float(move_probs[best_moves].sum()) if best_moves else 0.0
                 per_position_rows.append(
                     {
                         "scenario_id": entry.scenario_id,
                         "position_id": str(idx),
-                        "ply": str(ply),
-                        "player": str(player),
-                        "optimal_value": str(solve_result.value),
+                        "ply": str(plys[idx]),
+                        "player": str(players[idx]),
+                        "optimal_value": str(optimal_value),
                         "model_value": f"{model_value:.4f}",
-                        "model_move": str(move),
+                        "model_move": str(moves_list[idx]),
                         "model_move_value": str(chosen_value),
                         "model_move_optimal": "1" if chosen_value == optimal_value else "0",
                         "optimal_moves": "|".join(str(m) for m in best_moves),
                         "optimal_prob": f"{optimal_prob:.4f}",
                         "regret": f"{regret:.4f}",
-                        "board": board_to_string(state),
+                        "board": board_to_string(states[idx]),
                     }
                 )
 
@@ -481,6 +671,8 @@ def main():
             writer = csv.DictWriter(f, fieldnames=fieldnames)
             writer.writeheader()
             writer.writerows(per_position_rows)
+
+    write_plots(summary_rows, per_position_rows, results_dir)
 
     print(f"Saved results to {results_dir}")
 

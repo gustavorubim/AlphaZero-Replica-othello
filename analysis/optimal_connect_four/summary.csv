@@ -1,0 +1,2 @@
+scenario_id,checkpoint,positions,move_source,top1_acc,avg_regret,value_mae,value_sign_acc,vs_opt_games,vs_opt_wins,vs_opt_draws,vs_opt_losses,vs_opt_score
+c4_res_large_s2,outputs\c4_res_large_s2\model_57_ConnectFour.pt,1,policy,1.0000,0.0000,0.6135,1.0000,0,0,0,0,0.0000
