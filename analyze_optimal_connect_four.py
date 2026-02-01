@@ -34,7 +34,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from fullpipe import ConnectFour, ResNet, ConvNet, TransformerNet, MCTS
-from connect_four_solver import ConnectFourSolver, board_to_bitboards, NUMBA_AVAILABLE
+from connect_four_solver import ConnectFourSolver, board_to_bitboards, NUMBA_AVAILABLE, create_shared_tt, _next_power_of_2
 
 try:
     from tqdm import tqdm
@@ -370,6 +370,12 @@ def _init_worker(max_tt_size: int, use_numba: bool) -> None:
     _WORKER_SOLVER = ConnectFourSolver(max_tt_size=max_tt_size, use_numba=use_numba)
 
 
+def _init_worker_shared(shm_names: Dict[str, str], tt_size: int) -> None:
+    """Initializer for workers using shared-memory TT."""
+    global _WORKER_SOLVER
+    _WORKER_SOLVER = ConnectFourSolver.from_shared_tt(shm_names, tt_size)
+
+
 def _solve_one(args_tuple: Tuple[np.ndarray, int, int]) -> Tuple[int, Dict[int, int], List[int], int]:
     """Solve a single position in a worker process. Returns (ply, move_values, best_moves, opt_val)."""
     state, player, ply = args_tuple
@@ -411,13 +417,7 @@ def phase_solve(args, game: ConnectFour, results_dir: Path) -> Path:
 
     n_workers = args.solver_workers
     if n_workers == 0:
-        if use_numba:
-            n_workers = 1
-            print("[info] Using 1 solver worker for numba backend (best cache reuse).")
-        else:
-            n_workers = max(1, (os.cpu_count() or 2) - 1)
-    if use_numba and n_workers > 1:
-        print("[warn] Numba with multiple workers recompiles per process and duplicates TT; may be slower.")
+        n_workers = max(1, (os.cpu_count() or 2) - 1)
 
     states = []
     players_list = []
@@ -427,8 +427,20 @@ def phase_solve(args, game: ConnectFour, results_dir: Path) -> Path:
     best_moves_list = []
 
     if n_workers > 1:
-        print(f"Solving {len(sorted_positions)} positions with {n_workers} workers (bounded TT={args.max_tt_size} per worker)...")
-        with mp.Pool(processes=n_workers, initializer=_init_worker, initargs=(args.max_tt_size, use_numba)) as pool:
+        shm_names = None
+        shm_list = None
+        tt_size_actual = None
+        try:
+            if use_numba:
+                shm_names, shm_list, tt_size_actual = create_shared_tt(args.max_tt_size)
+                print(f"Solving {len(sorted_positions)} positions with {n_workers} workers (shared TT={tt_size_actual})...")
+                pool = mp.Pool(processes=n_workers, initializer=_init_worker_shared,
+                               initargs=(shm_names, tt_size_actual))
+            else:
+                print(f"Solving {len(sorted_positions)} positions with {n_workers} workers (TT={args.max_tt_size} per worker)...")
+                pool = mp.Pool(processes=n_workers, initializer=_init_worker,
+                               initargs=(args.max_tt_size, use_numba))
+
             results_iter = pool.imap(_solve_one, sorted_positions, chunksize=max(1, len(sorted_positions) // (n_workers * 4)))
             for i, (ply, mv, best, opt_val) in enumerate(tqdm(results_iter, total=len(sorted_positions), desc="Solving")):
                 state, player, _ = sorted_positions[i]
@@ -438,6 +450,14 @@ def phase_solve(args, game: ConnectFour, results_dir: Path) -> Path:
                 optimal_values.append(opt_val)
                 move_values_list.append(mv)
                 best_moves_list.append(best)
+
+            pool.close()
+            pool.join()
+        finally:
+            if shm_list is not None:
+                for shm in shm_list:
+                    shm.close()
+                    shm.unlink()
     else:
         solver = ConnectFourSolver(max_tt_size=args.max_tt_size, use_numba=use_numba)
         print(f"Solving {len(sorted_positions)} positions (single solver, sorted by ply desc)...")
@@ -1233,7 +1253,7 @@ def parse_args():
     parser.add_argument("--seed", type=int, default=0, help="RNG seed (0=random)")
     parser.add_argument("--write-per-position", action="store_true", help="Write per-position CSV")
     parser.add_argument("--batch-size", type=int, default=128, help="Batch size for inference")
-    parser.add_argument("--max-tt-size", type=int, default=2_000_000, help="Max transposition table entries")
+    parser.add_argument("--max-tt-size", type=int, default=8_388_608, help="Max transposition table entries (rounded to power of 2)")
     parser.add_argument("--solver-workers", type=int, default=0, help="Parallel solver workers (0=auto)")
     parser.add_argument("--solver-backend", type=str, default="auto", choices=["auto", "numba", "python"],
                         help="Solver backend (auto picks numba if available)")
@@ -1253,7 +1273,6 @@ def apply_preset(args):
         args.games_vs_opt = 0
         args.stratified = True
         args.solver_backend = "numba"
-        args.solver_workers = 1
         args.max_tt_size = min(args.max_tt_size, 300_000)
         args.ci_bootstrap = min(args.ci_bootstrap, 300)
         args.write_per_position = False
@@ -1262,8 +1281,6 @@ def apply_preset(args):
         args.games_vs_opt = max(args.games_vs_opt, 50)
         args.stratified = True
         args.solver_backend = "numba"
-        if args.solver_workers == 0:
-            args.solver_workers = 1
     return args
 
 
