@@ -2,9 +2,6 @@
 
 An advanced implementation of the AlphaZero algorithm for classic board games, built with PyTorch. This repository provides a comprehensive, single-file training pipeline (`fullpipe.py`) that is highly configurable and supports parallel self-play.
 
-![tictactoe](https://raw.githubusercontent.com/foersterrobert/AlphaZero/master/assets/tictactoe.gif)
-![connectfour](https://raw.githubusercontent.com/foersterrobert/AlphaZero/master/assets/connectfour.gif)
-
 ## Features
 
 - **Monolithic & Understandable**: The core logic is contained within `fullpipe.py`, making it easy to follow the entire pipeline from game logic to training.
