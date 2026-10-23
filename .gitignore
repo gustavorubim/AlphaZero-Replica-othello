@@ -16,3 +16,8 @@ __pycache__/
 # Experiment outputs
 outputs/
 runs/
+
+# Secrets / local config
+.env
+.evn
+.claude/settings.local.json
